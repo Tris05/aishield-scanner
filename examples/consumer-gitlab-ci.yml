@@ -1,15 +1,19 @@
 # Copy/merge this into a consumer project's .gitlab-ci.yml.
-# AIShield scans on this project's GitLab Runner; the target repository can be public GitHub or GitLab.
+# AIShield scans on this project's GitLab Runner; by default it scans this project.
 stages: [build, test, deploy]
 
 include:
-  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.1.0
+  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.2.0
     inputs:
-      repository-url: "https://github.com/OWNER/REPOSITORY"
-      # Omit branch to use the target repository's default branch.
-      branch: "main"
+      # Also attack the application's model with prompt-injection tests (uses your provider's API key).
+      enable-redteam: true
+      # To scan another repository instead of this one:
+      # repository-url: "https://github.com/OWNER/REPOSITORY"
+      # branch: "main"
       engine-image: "registry.gitlab.com/<namespace>/aishield-scanner/engine"
 
 # Add these as masked CI/CD variables in the consuming GitLab project:
 # AISECURITY_DASHBOARD_URL = https://<your-dashboard-backend>
 # AISECURITY_UPLOAD_TOKEN = same secret as backend AISHIELD_INGEST_TOKEN
+# OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY = key for the live tests
+# AISECURITY_REPOSITORY_TOKEN = read-only token, only for another private repository

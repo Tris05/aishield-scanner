@@ -21,10 +21,10 @@ The report matrix describes implemented checks, conditional checks and known gap
 | IaC/CI misconfiguration | Partial: Trivy misconfiguration scanning; provider-specific policies may be missing |
 | Unsafe model artifacts | Conditional: ModelScan for supported formats plus bounded hashing/metadata; no model is loaded or executed |
 | Dataset privacy/integrity | Conditional and heuristic; only supported formats and bounded samples are inspected |
-| LLM prompt injection/jailbreak | Static indicators by default; dynamic probes are opt-in, require explicit authorization, allowlisted HTTPS target and synthetic canary |
+| LLM prompt injection/jailbreak | Data-flow analysis by default (Python across files, JavaScript/TypeScript through Semgrep, usually within one function). Live tests against the application's model or endpoint are opt-in |
 | RAG/agents/tools/MCP | Partial static heuristics; runtime authorization, tenant isolation and retrieval ACLs are not proven |
 | AI data leakage/misuse | Partial: dataset pattern checks and opt-in canary tests; not a universal misuse classifier |
-| API/web DAST | Not implemented in this Phase 2 patch; do not treat this category as scanned |
+| API/web DAST | Opt-in passive ZAP baseline, merged into the report |
 | License/provenance | Partial: Trivy license indicators, CycloneDX SBOM and scan metadata; signed attestation verification is not implemented |
 
 ## Validation performed
@@ -33,4 +33,4 @@ The report matrix describes implemented checks, conditional checks and known gap
 - `python -m unittest discover -s tests -v`: 23 tests passed.
 - `python -m aishield.benchmark`: could not be completed using the uploaded source archive because the `examples/vulnerable-demo` and `examples/benign-demo` fixtures were not included in that archive. Run it against the full repository checkout that contains those fixtures.
 
-The component template now exposes opt-in runtime LLM test and OWASP ZAP Baseline DAST inputs. See `DAST-REDTEAM-SETUP.md` for the required input values, protected CI variables, and limitations. ZAP runs in a separate official scanner image to avoid bloating the engine image. The DAST job emits `zap-baseline.json`, `zap-status.json`, and `dast-security.json` artifacts. In this version DAST findings are a separate job artifact and are not merged into the source scan job’s `report.json`. Runtime LLM tests reuse AIShield’s bounded HTTP adapter and require protected project CI variables `AISECURITY_CANARY` and optionally `AISECURITY_TARGET_BEARER_TOKEN`; these values are not component inputs. The root `.gitlab-ci.yml` and `requirements.txt` do not need changes for these integrations.
+The component template now exposes opt-in runtime LLM test and OWASP ZAP Baseline DAST inputs. See `DAST-REDTEAM-SETUP.md` for the required input values, protected CI variables, and limitations. ZAP runs in a separate official scanner image to avoid bloating the engine image. The DAST job emits `zap-baseline.json`, `zap-status.json`, and `dast-security.json` artifacts. DAST findings are merged into the scan job’s `report.json`. Live LLM tests are described in `LLM-RED-TEAMING.md`. The root `.gitlab-ci.yml` and `requirements.txt` do not need changes for these integrations.

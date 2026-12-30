@@ -29,7 +29,8 @@ def run() -> None:
             payload={}
         finally:
             outfile.unlink(missing_ok=True)
-        valid_payload = isinstance(payload, dict) and ("Results" in payload)
+        # Trivy leaves out "Results" when a project has nothing for it to check. The report header is then still there.
+        valid_payload = isinstance(payload, dict) and ("Results" in payload or (proc.returncode == 0 and "SchemaVersion" in payload))
         result_entries = payload.get("Results") or [] if isinstance(payload, dict) else []
         if not isinstance(result_entries, list):
             result_entries = []
@@ -45,6 +46,7 @@ def run() -> None:
                 if not isinstance(vuln,dict): continue
                 sev=SEVERITY_MAP.get(str(vuln.get("Severity","UNKNOWN")).upper(),"medium")
                 findings.append(finding(scanner="trivy",category="dependency",rule_id=str(vuln.get("VulnerabilityID","trivy-vuln")),
+                    package=str(vuln.get("PkgName") or ""),installed_version=str(vuln.get("InstalledVersion") or ""),fixed_version=str(vuln.get("FixedVersion") or ""),
                     title=f"{vuln.get('VulnerabilityID','Vulnerability')} in {vuln.get('PkgName','dependency')}",description=str(vuln.get("Description") or "Trivy reported a package vulnerability."),severity=sev,confidence="high",path=target,
                     evidence=f"package={vuln.get('PkgName')}; installed={vuln.get('InstalledVersion')}; fixed={vuln.get('FixedVersion') or 'not reported'}; target_type={result_type}",recommendation=(f"Upgrade to a compatible version at or above {vuln.get('FixedVersion')} if validated; assess compatibility and transitive dependency constraints." if vuln.get("FixedVersion") else "Review the advisory and vendor guidance; no fixed version was reported."),references=[str(vuln.get("PrimaryURL"))] if vuln.get("PrimaryURL") else []))
             for mis in result.get("Misconfigurations",[]) or []:

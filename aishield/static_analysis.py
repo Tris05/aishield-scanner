@@ -1,10 +1,57 @@
 from __future__ import annotations
 import json, os, re, shutil, subprocess, tempfile
 from pathlib import Path
+from typing import NamedTuple
 from .common import finding, get_inventory, repo_root, reports_dir, write_stage
 from .inventory import scan_tree
 
 TIMEOUT = int(os.getenv("AISECURITY_TOOL_TIMEOUT", "900"))
+
+
+PY = frozenset({".py", ".ipynb"})
+JS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
+
+
+class Rule(NamedTuple):
+    rule_id: str
+    pattern: re.Pattern[str]
+    title: str
+    severity: str
+    confidence: str
+    cwe: str
+    suffixes: frozenset[str]
+    recommendation: str
+
+
+# (?<![\w.]) keeps method calls such as model.eval() in PyTorch or regex.exec() in JavaScript out.
+SUPPLEMENTARY_RULES = (
+    Rule("aishield.tls-verify-disabled", re.compile(r"\bverify\s*=\s*False\b"), "TLS certificate verification disabled", "high", "medium", "CWE-295", PY,
+         "Avoid disabling TLS certificate verification; configure a trusted CA bundle instead."),
+    Rule("aishield.js-tls-verify-disabled", re.compile(r"\brejectUnauthorized\s*:\s*false\b"), "TLS certificate verification disabled", "high", "medium", "CWE-295", JS,
+         "Keep rejectUnauthorized enabled and configure a trusted CA instead."),
+    Rule("aishield.subprocess-shell", re.compile(r"\bsubprocess\.(?:run|Popen|call|check_call|check_output)\s*\([^\n]{0,400}\bshell\s*=\s*True"), "Shell execution enabled in subprocess call", "high", "medium", "CWE-78", PY,
+         "Prefer argument arrays with shell=False and validate any user-controlled arguments."),
+    Rule("aishield.os-system", re.compile(r"\bos\.system\s*\("), "OS command constructed through os.system", "high", "medium", "CWE-78", PY,
+         "Use subprocess with an argument list and shell=False; avoid passing untrusted values to commands."),
+    Rule("aishield.js-child-process-exec", re.compile(r"\bchild_process\.exec(?:Sync)?\s*\(|(?<![\w.])execSync\s*\("), "Shell command executed through child_process", "high", "medium", "CWE-78", JS,
+         "Use execFile or spawn with an argument array and no shell; never pass untrusted text."),
+    Rule("aishield.dynamic-eval", re.compile(r"(?<![\w.])eval\s*\("), "Dynamic eval() usage", "high", "medium", "CWE-94", PY | JS,
+         "Avoid evaluating data as code. Use a safe parser or a constrained, explicit dispatch map."),
+    Rule("aishield.dynamic-exec", re.compile(r"(?<![\w.])exec\s*\("), "Dynamic exec() usage", "high", "medium", "CWE-94", PY,
+         "Avoid dynamically executing strings. Replace with explicit operations and strict input validation."),
+    Rule("aishield.pickle-load", re.compile(r"\bpickle\.loads?\s*\("), "Pickle deserialization detected", "high", "medium", "CWE-502", PY,
+         "Never load pickle data from an untrusted source. Prefer safer formats and integrity/provenance checks."),
+    Rule("aishield.torch-load", re.compile(r"\btorch\.load\s*\((?![^\n]*weights_only\s*=\s*True)"), "PyTorch model loading pattern requires review", "medium", "low", "CWE-502", PY,
+         "Prefer weights_only=True where supported and appropriate, pin trusted artifacts, and never load untrusted checkpoints."),
+)
+
+# Bandit files eval/exec under command injection; use the more precise weakness.
+BANDIT_CWE = {"B102": "CWE-94", "B307": "CWE-94"}
+
+
+def _cwe(value) -> str:
+    match = re.search(r"CWE-\d+", str(value or ""), re.I)
+    return match.group(0).upper() if match else ""
 
 
 def run_cmd(args: list[str], cwd: Path, timeout: int = TIMEOUT) -> tuple[int, str, str]:
@@ -40,12 +87,16 @@ def run() -> None:
             for item in payload.get("results", []) if isinstance(payload,dict) else []:
                 extra=item.get("extra",{}) or {}; sev=str(extra.get("severity","WARNING")).lower()
                 sevmap={"error":"high","warning":"medium","info":"low"}
-                findings.append(finding(scanner="semgrep", category="sast", rule_id=item.get("check_id","semgrep"),
+                meta=extra.get("metadata",{}) or {}
+                # Semgrep prefixes IDs with the rule file's folder; keep only our stable part.
+                check_id=str(item.get("check_id","semgrep")); check_id=check_id[check_id.find("aishield."):] if "aishield." in check_id else check_id
+                findings.append(finding(scanner="semgrep", category=meta.get("aishield_category","sast"), rule_id=check_id,
+                    cwe=_cwe(meta.get("cwe")), fix_spec=str(meta.get("fix_spec","")), end_line=(item.get("end",{}) or {}).get("line"),
                     title=extra.get("message") or item.get("check_id","Static analysis finding"),
                     description=extra.get("message") or "Semgrep reported a matching custom security rule.",
-                    severity=sevmap.get(sev, "medium"), confidence="high", path=item.get("path",""),
+                    severity=sevmap.get(sev, "medium"), confidence=str(meta.get("confidence","medium")).lower(), path=item.get("path",""),
                     line=(item.get("start",{}) or {}).get("line"), evidence="Source snippet omitted from reports; review the finding at the listed location.",
-                    recommendation="Review the data flow and replace the unsafe API/pattern with a constrained, validated alternative."))
+                    recommendation=str(meta.get("recommendation") or "Review the data flow and replace the unsafe API/pattern with a constrained, validated alternative.")))
             tools["semgrep"]={"exit_code":rc,"results":len(payload.get("results",[])) if isinstance(payload,dict) else None,"rules":str(rules)}
             if rc not in (0, 1): findings.append(finding(scanner="semgrep", category="coverage", title="Semgrep scan incomplete", description="Semgrep returned an error; raw tool output is not copied into report artifacts because it may contain source context.", severity="low", confidence="high", evidence=f"exit_code={rc}", recommendation="Review the job logs in a trusted environment, correct scanner setup/ruleset errors, and rerun."))
         else:
@@ -68,7 +119,8 @@ def run() -> None:
         for item in payload.get("results",[]) if isinstance(payload,dict) else []:
             sev=str(item.get("issue_severity","MEDIUM")).lower()
             mapping={"high":"high","medium":"medium","low":"low"}
-            findings.append(finding(scanner="bandit", category="sast", rule_id=item.get("test_id","bandit"), title=item.get("issue_text","Python security issue"),
+            findings.append(finding(scanner="bandit", category="sast", rule_id=item.get("test_id","bandit"),
+                cwe=BANDIT_CWE.get(str(item.get("test_id")), _cwe(f"CWE-{(item.get('issue_cwe') or {}).get('id')}")), title=item.get("issue_text","Python security issue"),
                 description=item.get("issue_text","Bandit reported a Python security pattern."), severity=mapping.get(sev,"medium"), confidence=str(item.get("issue_confidence","MEDIUM")).lower(),
                 path=item.get("filename",""),line=item.get("line_number"), evidence="Source snippet omitted from reports; review the finding at the listed location.", recommendation="Review the specific API and use a safer alternative or document a narrowly scoped false-positive suppression."))
         tools["bandit"]={"exit_code":rc,"results":len(payload.get("results",[])) if isinstance(payload,dict) else None}
@@ -76,30 +128,21 @@ def run() -> None:
     elif py_files:
         findings.append(finding(scanner="static-analysis", category="coverage", title="Bandit is unavailable", description="Python files exist but Bandit did not run.", severity="low", confidence="high", recommendation="Use the AIShield engine image or install its pinned requirements."))
 
-    # Deterministic supplementary rules for common AI-app hazards. These are indicators, not proof of exploitability.
-    text_exts={".py",".js",".jsx",".ts",".tsx",".java",".go",".rb",".php",".ipynb",".yaml",".yml",".toml",".json",".md",".txt",".sh",".tf",".sql",".ini",".cfg"}
-    patterns=[
-      (re.compile(r"\bverify\s*=\s*False\b"),"TLS certificate verification disabled","high","Avoid disabling TLS certificate verification; configure a trusted CA bundle instead."),
-      (re.compile(r"\bsubprocess\.(?:run|Popen|call|check_output)\s*\([^\n]{0,400}\bshell\s*=\s*True",re.I),"Shell execution enabled in subprocess call","high","Prefer argument arrays with shell=False and validate any user-controlled arguments."),
-      (re.compile(r"\beval\s*\("),"Dynamic eval() usage","high","Avoid evaluating data as code. Use a safe parser or a constrained, explicit dispatch map."),
-      (re.compile(r"\bexec\s*\("),"Dynamic exec() usage","high","Avoid dynamically executing strings. Replace with explicit operations and strict input validation."),
-      (re.compile(r"\bpickle\.(?:load|loads)\s*\("),"Pickle deserialization detected","high","Never load pickle data from an untrusted source. Prefer safer formats and integrity/provenance checks."),
-      (re.compile(r"\btorch\.load\s*\("),"PyTorch model loading pattern requires review","medium","Prefer weights_only=True where supported and appropriate, pin trusted artifacts, and never load untrusted checkpoints."),
-      (re.compile(r"\brequests\.(?:get|post|put|delete)\s*\([^\n]{0,300}\bverify\s*=\s*False",re.I),"HTTP client disables TLS verification","high","Keep TLS verification enabled and configure a trusted CA bundle."),
-      (re.compile(r"\bos\.system\s*\("),"OS command constructed through os.system","high","Use subprocess with an argument list and shell=False; avoid passing untrusted values to commands."),
-    ]
+    # Deterministic supplementary rules. These are indicators, not proof of exploitability.
     for ent in inv.get("files",[]):
-        if not ent.get("is_text_candidate") or (ent.get("suffix") not in text_exts and str(ent.get("name", "")).lower() != "dockerfile"): continue
+        if not ent.get("is_text_candidate"): continue
         p=root/ent["path"]
+        rules=[r for r in SUPPLEMENTARY_RULES if ent.get("suffix") in r.suffixes]
+        if not rules: continue
         try: lines=p.read_text(encoding="utf-8",errors="ignore").splitlines()
         except OSError: continue
         for lineno,line in enumerate(lines,1):
-            if len(line)>4000: continue
-            for rx,title,sev,rec in patterns:
-                if rx.search(line):
-                    findings.append(finding(scanner="ai-security-rules",category="ai-code-security",rule_id=rx.pattern,title=title,
-                        description="A static pattern matched a potentially unsafe operation. Context and reachability require review.",severity=sev,confidence="low" if title.startswith("PyTorch") else "medium",
-                        path=ent["path"],line=lineno,evidence="A bounded source line matched the rule; source text is intentionally omitted from reports.",recommendation=rec))
+            if len(line)>4000 or line.lstrip().startswith(("#", "//")): continue
+            for rule in rules:
+                if rule.pattern.search(line):
+                    findings.append(finding(scanner="ai-security-rules",category="ai-code-security",rule_id=rule.rule_id,title=rule.title,cwe=rule.cwe,
+                        description="A static pattern matched a potentially unsafe operation. Context and reachability require review.",severity=rule.severity,confidence=rule.confidence,
+                        path=ent["path"],line=lineno,evidence="A bounded source line matched the rule; source text is intentionally omitted from reports.",recommendation=rule.recommendation))
     write_stage("static-analysis", findings, {"tools":tools,"python_file_count":len(py_files),"supplementary_rules":"heuristic; review before treating as confirmed"})
     print(f"Static analysis: {len(findings)} findings")
 

@@ -11,6 +11,7 @@ from typing import Any
 from .common import reports_dir, read_json
 
 SEVERITY_ORDER = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
+CODE_CATEGORIES = {"sast", "ai-code-security", "secure-coding", "llm-application-security", "agent-tool-security"}
 CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
 SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
 VULN_ID_RE = re.compile(r"\b(?:CVE-\d{4}-\d{3,}|GHSA-[0-9a-z-]+|PYSEC-\d{4}-\d+|RUSTSEC-\d{4}-\d+|GO-\d{4}-\d+)\b", re.I)
@@ -56,7 +57,7 @@ def _integrate_external_dast(directory: Path, pipeline_stages: list[dict], execu
 
     zap_status = read_json(status_path, {})
     if isinstance(zap_status, dict) and zap_status:
-        if str(zap_status.get("status", "unknown")).lower() != "completed" or zap_status.get("exit_code") != 0:
+        if str(zap_status.get("status", "unknown")).lower() != "completed":
             incomplete_reason = incomplete_reason or "ZAP status report indicates an operational error."
 
     stage_entry = {
@@ -114,15 +115,24 @@ def _integrate_redteam_garak(directory: Path, pipeline_stages: list[dict], execu
 
 def _finding_key(item: dict[str, Any]) -> tuple[Any, ...]:
     text = " ".join((str(item.get("rule_id", "")), str(item.get("title", "")), str(item.get("evidence", ""))))
-    vuln_match = VULN_ID_RE.search(text)
+    # OSV names an advisory by its GHSA number and lists the CVE as an alias; Trivy uses the CVE. The CVE joins both.
+    vuln_match = re.search(r"\bCVE-\d{4}-\d{3,}\b", text, re.I) or VULN_ID_RE.search(text)
     if vuln_match:
         package_match = PACKAGE_RE.search(str(item.get("evidence", "")))
         package = package_match.group(1).lower() if package_match else ""
         return ("vulnerability", vuln_match.group(0).upper(), package, str(item.get("path", "")))
+    if item.get("path") and item.get("line"):
+        # Several tools often report the same secret, or the same weakness on the same line, under
+        # different titles. One entry keeps the report readable and yields one fix, not several
+        # conflicting ones.
+        if item.get("category") == "secrets" or item.get("cwe") == "CWE-798":
+            return ("secret", item.get("path"), item.get("line"))
+        if item.get("cwe") and item.get("category") in CODE_CATEGORIES:
+            return ("weakness", item.get("path"), item.get("line"), item.get("cwe"))
     # If multiple tools emit the same source-level rule at the same location, retain one finding
     # while preserving every contributing scanner in source_scanners.
     if item.get("path") and item.get("line") and item.get("category") in {
-        "sast", "secure-coding", "llm-application-security", "agent-tool-security"
+        "sast", "secure-coding", "llm-application-security", "agent-tool-security", "ai-code-security"
     }:
         return ("source-location", item.get("category"), item.get("path"), item.get("line"), item.get("title"))
     return ("tool-finding", item.get("id"), item.get("scanner"), item.get("path"), item.get("line"))
@@ -149,11 +159,17 @@ def normalize_findings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         new_sev = str(item.get("severity", "medium")).lower()
         if SEVERITY_ORDER.get(new_sev, 3) > SEVERITY_ORDER.get(old_sev, 3):
             existing["severity"] = new_sev
+            if key[0] in {"weakness", "secret"}:
+                # Describe the merged entry with its most severe, usually most specific, source.
+                for field in ("id", "rule_id", "title", "description", "recommendation", "evidence",
+                              "category", "scanner", "end_line", "fix_spec"):
+                    if item.get(field):
+                        existing[field] = item[field]
         old_conf = str(existing.get("confidence", "medium")).lower()
         new_conf = str(item.get("confidence", "medium")).lower()
         if CONFIDENCE_ORDER.get(new_conf, 2) > CONFIDENCE_ORDER.get(old_conf, 2):
             existing["confidence"] = new_conf
-        for field in ("evidence", "recommendation", "description"):
+        for field in ("evidence", "recommendation", "description", "package", "installed_version", "fixed_version"):
             if not existing.get(field) and item.get(field):
                 existing[field] = item[field]
     return list(merged.values())
@@ -254,7 +270,7 @@ def run() -> int:
     if categories:
         lines.extend(["", "| Category | Status | Checks |", "|---|---|---|"])
         for category in categories:
-            lines.append(f"| {category.get('id', 'unknown')} | {category.get('status', 'unknown')} (execution: {category.get('execution_status', 'not_available')}) | {', '.join(category.get('scanners', [])) or 'None integrated'} |")
+            lines.append(f"| {category.get('id', 'unknown')} | {category.get('status', 'unknown')} (execution: {', '.join(f'{k}={v}' for k, v in (category.get('stage_status') or {}).items()) or 'not_available'}) | {', '.join(category.get('scanners', [])) or 'None integrated'} |")
     lines.extend(["", "## Generated artifacts", "", "The JSON report is uploaded to the AIShield Dashboard; local GitLab artifacts remain available for troubleshooting."])
     for artifact in artifact_paths:
         lines.append(f"- `{artifact}`")

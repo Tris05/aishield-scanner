@@ -26,6 +26,7 @@ PRIVILEGED_SINKS = {
     "dynamic code execution": re.compile(r"\b(?:eval|exec)\s*\(", re.I),
     "filesystem mutation": re.compile(r"\b(?:unlink|rmtree|write_text|write_bytes|writeFile|rmSync)\s*\(", re.I),
 }
+RULE_CWE = {"aishield.mcp-shell-execution": "CWE-78", "aishield.mcp-dynamic-code-execution": "CWE-94"}
 HTTP_TRANSPORT = re.compile(r"streamable[-_ ]?http|sse_server|SSEServerTransport|HTTPServerTransport", re.I)
 AUTH_INDICATORS = re.compile(r"\b(?:auth(?:entication|orization)?|oauth|bearer|jwt|verify_token|token_verifier|identity_provider)\b", re.I)
 MAX_MCP_FILES = max(1, min(5000, int(os.getenv("AISECURITY_MAX_MCP_FILES", "500"))))
@@ -33,24 +34,28 @@ MAX_FILE_BYTES = max(1024, min(5_000_000, int(os.getenv("AISECURITY_MAX_MCP_FILE
 MAX_TOTAL_TEXT_BYTES = max(MAX_FILE_BYTES, min(100 * 1024 * 1024, int(os.getenv("AISECURITY_MAX_MCP_TOTAL_TEXT_BYTES", str(25 * 1024 * 1024)))))
 
 
-def inspect_mcp_source(text: str) -> list[tuple[str, str, str, str]]:
-    """Return (title, severity, confidence, recommendation) indicators for a source file."""
+def inspect_mcp_source(text: str) -> list[tuple[str, str, str, str, str, int]]:
+    """Return (title, severity, confidence, recommendation, rule_id, line) indicators for a source file."""
     if not MCP_MARKERS.search(text):
         return []
     output = []
     if TOOL_REGISTRATION.search(text):
         for label, pattern in PRIVILEGED_SINKS.items():
-            if pattern.search(text):
+            match = pattern.search(text)
+            if match:
                 output.append((
                     f"MCP tool surface and {label} occur in the same file",
                     "medium", "low",
                     "Review each tool's authorization, schema validation and least-privilege boundary. Avoid passing model/user-controlled arguments to privileged sinks; use explicit allowlists and require approval for high-impact actions.",
+                    "aishield.mcp-" + label.replace(" ", "-"), text.count("\n", 0, match.start()) + 1,
                 ))
-    if HTTP_TRANSPORT.search(text) and not AUTH_INDICATORS.search(text):
+    transport = HTTP_TRANSPORT.search(text)
+    if transport and not AUTH_INDICATORS.search(text):
         output.append((
             "MCP HTTP transport has no obvious in-file authentication indicator",
             "info", "low",
             "Verify authentication and per-tool authorization at the server or trusted gateway. This heuristic cannot see middleware, reverse proxies or identity controls configured elsewhere.",
+            "aishield.mcp-http-without-auth", text.count("\n", 0, transport.start()) + 1,
         ))
     return output
 
@@ -86,11 +91,11 @@ def run() -> None:
         if not MCP_MARKERS.search(text):
             continue
         mcp_files += 1
-        for title, severity, confidence, recommendation in inspect_mcp_source(text):
+        for title, severity, confidence, recommendation, rule_id, line in inspect_mcp_source(text):
             findings.append(finding(
-                scanner="mcp-security", category="agent-tool-security", rule_id=title,
+                scanner="mcp-security", category="agent-tool-security", rule_id=rule_id, cwe=RULE_CWE.get(rule_id, ""), fix_spec="mcp-tool-hardening",
                 title=title, description="A conservative MCP source heuristic matched a potentially sensitive tool or transport pattern. This is a review indicator, not proof of exploitability.",
-                severity=severity, confidence=confidence, path=rel,
+                severity=severity, confidence=confidence, path=rel, line=line,
                 evidence="Source content is intentionally omitted from reports; review the file and deployment boundary.",
                 recommendation=recommendation,
             ))

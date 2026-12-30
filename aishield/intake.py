@@ -1,4 +1,10 @@
-"""Resolve the scan target safely: current GitLab checkout or an explicitly provided HTTPS Git URL."""
+"""Resolve the scan target safely.
+
+- No URL and no branch: scan the pipeline's own checkout, i.e. the exact commit that was pushed.
+  This needs no credentials, so it also works for private projects.
+- Branch only: clone that branch of the current project, using the job token.
+- URL: clone that repository. Private ones need AISECURITY_REPOSITORY_TOKEN (read-only).
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -43,9 +49,30 @@ def validate_repository_url(raw_url: str, allowed_hosts: set[str], allow_private
     return raw_url.strip(), addresses
 
 
+# Git runs this helper itself. It reads the credential from the environment, so the token never
+# appears in a command line, a URL, a log or the clone's .git/config.
+CREDENTIAL_HELPER = '!f() { test "$1" = get && printf "username=%s\\npassword=%s\\n" "$AISHIELD_GIT_USERNAME" "$AISHIELD_GIT_PASSWORD"; }; f'
+
+
+def clone_credentials(url: str) -> tuple[str, str] | None:
+    """Return (username, token) for a clone, or None for anonymous access."""
+    host = (urlparse(url).hostname or "").lower()
+    token = os.getenv("AISECURITY_REPOSITORY_TOKEN", "").strip()
+    if token:
+        return ("x-access-token" if host == "github.com" else "oauth2"), token
+    # The job token is only ever used for the project the pipeline belongs to.
+    own = os.getenv("CI_PROJECT_URL", "").strip().removesuffix(".git").lower()
+    job_token = os.getenv("CI_JOB_TOKEN", "").strip()
+    if job_token and own and url.removesuffix(".git").lower() == own:
+        return "gitlab-ci-token", job_token
+    return None
+
+
 def resolve_target() -> Path:
     workspace = Path(os.getenv("CI_PROJECT_DIR", ".")).resolve()
     configured_url = os.getenv("AISECURITY_REPOSITORY_URL", "").strip()
+    if not configured_url and os.getenv("AISECURITY_BRANCH", "").strip():
+        configured_url = os.getenv("CI_PROJECT_URL", "").strip()
     if not configured_url:
         current = Path(os.getenv("AISECURITY_REPO", workspace)).resolve()
         if not current.is_dir():
@@ -63,7 +90,12 @@ def resolve_target() -> Path:
                 "GIT_LFS_SKIP_SMUDGE": "1", "GIT_OPTIONAL_LOCKS": "0"})
     branch = os.getenv("AISECURITY_BRANCH", "").strip()
     command = ["git", "-c", "http.followRedirects=false", "-c", "http.sslVerify=true", "-c", "protocol.file.allow=never",
-               "-c", "protocol.ext.allow=never", "clone", "--depth=1", "--single-branch", "--no-recurse-submodules"]
+               "-c", "protocol.ext.allow=never", "-c", "credential.helper="]
+    credentials = clone_credentials(clone_url)
+    if credentials:
+        env["AISHIELD_GIT_USERNAME"], env["AISHIELD_GIT_PASSWORD"] = credentials
+        command.extend(["-c", f"credential.helper={CREDENTIAL_HELPER}"])
+    command.extend(["clone", "--depth=1", "--single-branch", "--no-recurse-submodules"])
     if branch:
         if branch.startswith("-") or "\x00" in branch or len(branch) > 240:
             shutil.rmtree(destination, ignore_errors=True)
@@ -81,7 +113,7 @@ def resolve_target() -> Path:
     if completed.returncode != 0:
         shutil.rmtree(destination, ignore_errors=True)
         # Do not persist Git stderr: it may include repository URLs or credential-like material.
-        raise RuntimeError(f"Git clone failed with exit code {completed.returncode}. Check repository visibility, exact host allowlist, and network policy.")
+        raise RuntimeError(f"Git clone failed with exit code {completed.returncode}. Check the URL and branch. A private repository needs a read-only token in the masked CI/CD variable AISECURITY_REPOSITORY_TOKEN.")
     if not (destination / ".git").is_dir():
         shutil.rmtree(destination, ignore_errors=True)
         raise RuntimeError("Git clone did not produce a repository worktree.")
