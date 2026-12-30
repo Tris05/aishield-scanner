@@ -1,17 +1,104 @@
 spec:
   component: [version]
   inputs:
-    branch:
-      description: "Optional branch to scan on the target public repository. If blank, Git uses its default branch."
-      default: ""
     stage:
       description: "Existing GitLab pipeline stage in which AIShield runs."
       default: test
+    repository-url:
+      description: "HTTPS github.com or gitlab.com repository to scan. Blank scans this project's own checkout, i.e. the exact commit that triggered the pipeline."
+      default: ""
+    branch:
+      description: "Branch to scan. Blank uses the pushed commit, or the default branch when repository-url is set."
+      default: ""
+    engine-image:
+      description: "Scanner engine image without a tag. The component version is appended."
+      default: "registry.gitlab.com/trisai-secure/eagleshield/engine"
+    fail-on:
+      description: "Fail the job for findings at or above this severity. Blank uses .config, then none."
+      default: ""
+      options: ["", "critical", "high", "medium", "low", "info", "none"]
+    upload-required:
+      description: "Fail the job when the report cannot be uploaded to the dashboard."
+      type: boolean
+      default: true
+    enable-redteam:
+      description: "Authorize live prompt-injection tests. Only enable for a model or application you may test; provider usage may be billed."
+      type: boolean
+      default: false
+    llm-redteam-mode:
+      description: "auto: test llm-target-url if set, otherwise test the application's model with the system prompt found in the code. garak: run NVIDIA Garak."
+      default: auto
+      options: ["auto", "endpoint", "model", "garak", "custom"]
+    llm-provider:
+      description: "Model mode: openai, anthropic or gemini. Blank picks the one whose API key variable is set."
+      default: ""
+      options: ["", "openai", "anthropic", "gemini"]
+    llm-model:
+      description: "Model mode: model ID. Blank uses the model name found in the code."
+      default: ""
+    llm-base-url:
+      description: "Model mode: base URL of an OpenAI-compatible API, e.g. https://llm.example.com/v1. Its host must be in llm-allowed-hosts."
+      default: ""
+    llm-target-url:
+      description: "Endpoint mode: HTTPS chat endpoint of a running test deployment."
+      default: ""
+    llm-allowed-hosts:
+      description: "Exact hostnames, comma separated, that the live tests may contact for llm-target-url or llm-base-url."
+      default: ""
+    llm-request-field:
+      description: "Endpoint mode: JSON field that carries the user message. Blank uses input."
+      default: ""
+    llm-allow-private-target:
+      description: "Allow a non-public address. Only for an isolated staging environment."
+      type: boolean
+      default: false
+    llm-max-requests:
+      description: "Upper limit on live test requests (1-200). Blank uses .config, then 60."
+      default: ""
+    llm-garak-target-type:
+      description: "Garak generator type."
+      default: ""
+    llm-garak-target-name:
+      description: "Garak model ID."
+      default: ""
+    llm-garak-probes:
+      description: "Comma-separated Garak probes.* modules."
+      default: ""
+    llm-garak-generations:
+      description: "Garak generations per probe (1-3)."
+      default: ""
+    llm-garak-base-url:
+      description: "Base URL for openai.OpenAICompatible."
+      default: ""
+    llm-garak-allowed-hosts:
+      description: "Exact hostnames allowed for llm-garak-base-url."
+      default: ""
+    enable-dast:
+      description: "Run a passive OWASP ZAP baseline scan against dast-target-url."
+      type: boolean
+      default: false
+    dast-target-url:
+      description: "HTTPS URL of a running test deployment you may scan."
+      default: ""
+    dast-allowed-hosts:
+      description: "Exact hostnames ZAP may target."
+      default: ""
+    dast-allow-private-target:
+      description: "Allow a non-public address. Only for an isolated staging environment."
+      type: boolean
+      default: false
 ---
+# Credentials are never inputs. Set them as masked CI/CD variables:
+#   AISECURITY_DASHBOARD_URL, AISECURITY_UPLOAD_TOKEN      report upload
+#   AISECURITY_REPOSITORY_TOKEN                            another private repository (read-only)
+#   OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY    live model tests
+#   AISECURITY_LLM_API_KEY                                 key for the llm-base-url server
+#   AISECURITY_TARGET_BEARER_TOKEN, AISECURITY_CANARY      live endpoint tests
+# A CI/CD variable with the same name takes precedence over the value set here.
 ai-security:scan:
   stage: $[[ inputs.stage ]]
   image:
-    name: "registry.gitlab.com/trisai-secure/eagleshield/engine:$[[ component.version ]]"
+    name: "$[[ inputs.engine-image ]]:$[[ component.version ]]"
     entrypoint: [""]
   # If DAST is enabled, wait for its job and merge its normalized/raw reports into
   # the final report bundle. The dependency is optional when DAST is disabled.
@@ -20,10 +107,28 @@ ai-security:scan:
       artifacts: true
       optional: true
   variables:
-    AISECURITY_REPOSITORY_URL: "$CI_PROJECT_URL"
+    AISECURITY_REPOSITORY_URL: "$[[ inputs.repository-url ]]"
     AISECURITY_BRANCH: "$[[ inputs.branch ]]"
     AISECURITY_REPORT_DIR: "aishield-reports"
-    AISECURITY_UPLOAD_REQUIRED: "true"
+    AISECURITY_UPLOAD_REQUIRED: "$[[ inputs.upload-required ]]"
+    AISECURITY_FAIL_ON: "$[[ inputs.fail-on ]]"
+    AISECURITY_AUTHORIZED: "$[[ inputs.enable-redteam ]]"
+    AISECURITY_LLM_REDTEAM_MODE: "$[[ inputs.llm-redteam-mode ]]"
+    AISECURITY_LLM_PROVIDER: "$[[ inputs.llm-provider ]]"
+    AISECURITY_LLM_MODEL: "$[[ inputs.llm-model ]]"
+    AISECURITY_LLM_BASE_URL: "$[[ inputs.llm-base-url ]]"
+    AISECURITY_TARGET_URL: "$[[ inputs.llm-target-url ]]"
+    AISECURITY_ALLOWED_HOSTS: "$[[ inputs.llm-allowed-hosts ]]"
+    AISECURITY_REQUEST_FIELD: "$[[ inputs.llm-request-field ]]"
+    AISECURITY_ALLOW_PRIVATE_TARGET: "$[[ inputs.llm-allow-private-target ]]"
+    AISECURITY_MAX_REDTEAM_REQUESTS: "$[[ inputs.llm-max-requests ]]"
+    AISECURITY_GARAK_TARGET_TYPE: "$[[ inputs.llm-garak-target-type ]]"
+    AISECURITY_GARAK_TARGET_NAME: "$[[ inputs.llm-garak-target-name ]]"
+    AISECURITY_GARAK_PROBES: "$[[ inputs.llm-garak-probes ]]"
+    AISECURITY_GARAK_GENERATIONS: "$[[ inputs.llm-garak-generations ]]"
+    AISECURITY_GARAK_BASE_URL: "$[[ inputs.llm-garak-base-url ]]"
+    AISECURITY_GARAK_ALLOWED_HOSTS: "$[[ inputs.llm-garak-allowed-hosts ]]"
+    AISECURITY_ENABLE_DAST: "$[[ inputs.enable-dast ]]"
   script:
     - |
       AISECURITY_REPO_PATH="$(python -m aishield.intake)" || exit $?
@@ -39,7 +144,8 @@ ai-security:scan:
       set +e
       python -m aishield.pipeline
       scan_rc=$?
-      python -m aishield.uploader --required
+      # Reads AISECURITY_UPLOAD_REQUIRED.
+      python -m aishield.uploader
       upload_rc=$?
       set -e
 
@@ -71,8 +177,13 @@ ai-security:dast:
     name: ghcr.io/zaproxy/zaproxy:stable
     entrypoint: [""]
   rules:
-    - if: '$AISECURITY_ENABLE_DAST == "true"'
+    - if: '"$[[ inputs.enable-dast ]]" == "true" || $AISECURITY_ENABLE_DAST == "true"'
     - when: never
+  variables:
+    AISECURITY_DAST_TARGET_URL: "$[[ inputs.dast-target-url ]]"
+    AISECURITY_DAST_ALLOWED_HOSTS: "$[[ inputs.dast-allowed-hosts ]]"
+    AISECURITY_DAST_ALLOW_PRIVATE_TARGET: "$[[ inputs.dast-allow-private-target ]]"
+    AISECURITY_FAIL_ON: "$[[ inputs.fail-on ]]"
 
   script:
     - |
@@ -117,14 +228,19 @@ ai-security:dast:
         exit 1
       fi
       set +e
-      /zap/zap-baseline.py -t "$AISECURITY_DAST_TARGET_URL" -J aishield-reports/zap-baseline.json
+      # ZAP only writes report files below /zap/wrk and stops if that folder is missing.
+      mkdir -p /zap/wrk
+      /zap/zap-baseline.py -t "$AISECURITY_DAST_TARGET_URL" -J zap-baseline.json
       zap_rc=$?
+      cp /zap/wrk/zap-baseline.json aishield-reports/zap-baseline.json
       set -e
       python3 - "$zap_rc" <<'PY'
       import json, sys
       from pathlib import Path
       rc = int(sys.argv[1])
-      status = "completed" if rc == 0 else "error"
+      # ZAP exit codes: 0 no alerts, 1 at least one FAIL rule, 2 at least one WARN rule, 3 did not run.
+      ran = rc in (0, 1, 2)
+      status = "completed" if ran else "error"
       Path("aishield-reports/zap-status.json").write_text(json.dumps({"status":status,"exit_code":rc,"mode":"baseline-passive"}, indent=2)+"\n")
       # Normalize ZAP alerts into a small AIShield-compatible report. Raw response bodies are never copied.
       findings=[]
@@ -149,16 +265,16 @@ ai-security:dast:
                   findings.append({"id":hashlib.sha256(("owasp-zap|"+title+"|"+evidence).encode()).hexdigest()[:20],"scanner":"owasp-zap-baseline","category":"api-web-dast","rule_id":str(alert.get("pluginid","zap-alert")),"title":title,"description":str(alert.get("desc", ""))[:1500],"severity":sevmap.get(risk,"info"),"confidence":"medium","path":"","line":None,"evidence":evidence,"recommendation":str(alert.get("solution", "Review the alert and apply the documented guidance."))[:1200],"references":["https://www.zaproxy.org/docs/alerts/"],"verified":False})
       except Exception as exc:
           findings.append({"id":"zap-report-error","scanner":"owasp-zap-baseline","category":"coverage","rule_id":"zap-report-invalid","title":"ZAP report missing or invalid","description":"ZAP did not produce a readable JSON report; this is not a clean scan.","severity":"low","confidence":"high","path":"","line":None,"evidence":type(exc).__name__,"recommendation":"Review ZAP execution and artifact paths, then rerun DAST.","references":["https://www.zaproxy.org/docs/docker/baseline-scan/"],"verified":False})
-      if rc != 0:
+      if not ran:
           findings.append({"id":"zap-incomplete","scanner":"owasp-zap-baseline","category":"coverage","rule_id":"zap-scan-incomplete","title":"ZAP scan did not complete cleanly","description":"The ZAP process exited non-zero; findings collected are retained but coverage is incomplete.","severity":"low","confidence":"high","path":"","line":None,"evidence":f"exit_code={rc}","recommendation":"Resolve the ZAP execution error and rerun.","references":["https://www.zaproxy.org/docs/docker/baseline-scan/"],"verified":False})
-      report={"schema_version":"1.1","stage":"dast-security","metadata":{"status":"completed" if rc == 0 else "incomplete","engine":"OWASP ZAP Baseline","mode":"passive","target_host":__import__("urllib.parse",fromlist=["urlparse"]).urlparse(__import__("os").getenv("AISECURITY_DAST_TARGET_URL","")).hostname,"alert_count":len(findings),"zap_exit_code":rc},"findings":findings}
+      report={"schema_version":"1.1","stage":"dast-security","metadata":{"status":"completed" if ran else "incomplete","engine":"OWASP ZAP Baseline","mode":"passive","target_host":__import__("urllib.parse",fromlist=["urlparse"]).urlparse(__import__("os").getenv("AISECURITY_DAST_TARGET_URL","")).hostname,"alert_count":len(findings),"zap_exit_code":rc},"findings":findings}
       Path("aishield-reports/dast-security.json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
-      threshold=__import__("os").getenv("AISECURITY_FAIL_ON","high").lower()
+      threshold=__import__("os").getenv("AISECURITY_FAIL_ON","").lower() or "none"
       order={"critical":5,"high":4,"medium":3,"low":2,"info":1}
       gate=0 if threshold=="none" else order.get(threshold,4)
       violations=[f for f in findings if f.get("category")!="coverage" and gate and order.get(f.get("severity","medium"),3)>=gate]
       print(f"AIShield DAST report: {len(findings)} finding(s), ZAP exit={rc}, threshold={threshold}")
-      sys.exit(1 if rc != 0 or any(f.get("category")=="coverage" for f in findings) or violations else 0)
+      sys.exit(1 if not ran or any(f.get("category")=="coverage" for f in findings) or violations else 0)
       PY
   artifacts:
     when: always

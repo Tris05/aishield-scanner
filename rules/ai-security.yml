@@ -38,6 +38,7 @@ rules:
     metadata:
       category: security
       confidence: LOW
+      cwe: "CWE-502"
     pattern: torch.load($PATH, ...)
   - id: aishield.python.tls-verify-disabled
     languages: [python]
@@ -50,3 +51,210 @@ rules:
     pattern-either:
       - pattern: requests.$METHOD(..., verify=False, ...)
       - pattern: httpx.$METHOD(..., verify=False, ...)
+  - id: aishield.js.prompt-injection.user-input-in-system-prompt
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "User input is placed in the model's system instructions"
+    metadata:
+      category: security
+      aishield_category: llm-application-security
+      confidence: HIGH
+      cwe: "CWE-1427"
+      fix_spec: prompt-injection-direct
+      recommendation: "Keep the system message constant. Send user input only in a separate user message, and enforce permissions in code."
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.body
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.searchParams
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request|ctx\.request|ctx\.req|c\.req|event|.*nextUrl)$
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: escapeHtml(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: $SCHEMA.parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: '{role: "system", content: $SINK}'
+              - pattern: '{role: "developer", content: $SINK}'
+              - pattern: '{..., system: $SINK, ...}'
+              - pattern: '{..., instructions: $SINK, ...}'
+              - pattern: '{..., systemInstruction: $SINK, ...}'
+              - pattern: new SystemMessage($SINK)
+          - focus-metavariable: $SINK
+  - id: aishield.js.prompt-injection.external-content-in-system-prompt
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "External content is placed in the model's system instructions"
+    metadata:
+      category: security
+      aishield_category: llm-application-security
+      confidence: HIGH
+      cwe: "CWE-1427"
+      fix_spec: prompt-injection-indirect
+      recommendation: "Keep the system message constant. Pass external content in a user or tool message, clearly marked as data."
+    pattern-sources:
+      - pattern: fetch(...)
+      - pattern: axios.get(...)
+      - pattern: axios(...)
+      - pattern: fs.readFileSync(...)
+      - pattern: fs.readFile(...)
+      - pattern: $STORE.similaritySearch(...)
+      - pattern: $STORE.getRelevantDocuments(...)
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: escapeHtml(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: $SCHEMA.parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: '{role: "system", content: $SINK}'
+              - pattern: '{role: "developer", content: $SINK}'
+              - pattern: '{..., system: $SINK, ...}'
+              - pattern: '{..., instructions: $SINK, ...}'
+              - pattern: '{..., systemInstruction: $SINK, ...}'
+              - pattern: new SystemMessage($SINK)
+          - focus-metavariable: $SINK
+  - id: aishield.js.llm-output.code-execution
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Model output is executed as code"
+    metadata:
+      category: security
+      aishield_category: llm-application-security
+      confidence: HIGH
+      cwe: "CWE-94"
+      fix_spec: unsafe-llm-output
+      recommendation: "Never execute generated text. Validate structured output and map it to fixed operations."
+    pattern-sources:
+      - pattern: $C.chat.completions.create(...)
+      - pattern: $C.responses.create(...)
+      - pattern: $C.messages.create(...)
+      - pattern: $C.generateContent(...)
+      - pattern: generateText(...)
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: escapeHtml(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: $SCHEMA.parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: 'eval($SINK)'
+              - pattern: 'new Function($SINK)'
+              - pattern: 'vm.runInNewContext($SINK, ...)'
+              - pattern: 'vm.runInThisContext($SINK, ...)'
+          - focus-metavariable: $SINK
+  - id: aishield.js.llm-output.command-execution
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Model output reaches an operating-system command"
+    metadata:
+      category: security
+      aishield_category: llm-application-security
+      confidence: HIGH
+      cwe: "CWE-78"
+      fix_spec: unsafe-llm-output
+      recommendation: "Choose from an allowlist of fixed commands and use execFile with validated arguments."
+    pattern-sources:
+      - pattern: $C.chat.completions.create(...)
+      - pattern: $C.responses.create(...)
+      - pattern: $C.messages.create(...)
+      - pattern: $C.generateContent(...)
+      - pattern: generateText(...)
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: escapeHtml(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: $SCHEMA.parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: 'exec($SINK, ...)'
+              - pattern: 'execSync($SINK, ...)'
+              - pattern: '$CP.exec($SINK, ...)'
+              - pattern: '$CP.execSync($SINK, ...)'
+          - focus-metavariable: $SINK
+  - id: aishield.js.llm-output.unescaped-html
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Model output is inserted into HTML without escaping"
+    metadata:
+      category: security
+      aishield_category: llm-application-security
+      confidence: MEDIUM
+      cwe: "CWE-79"
+      fix_spec: unsafe-llm-output
+      recommendation: "Render model output as text, or sanitize it with an allowlist such as DOMPurify."
+    pattern-sources:
+      - pattern: $C.chat.completions.create(...)
+      - pattern: $C.responses.create(...)
+      - pattern: $C.messages.create(...)
+      - pattern: $C.generateContent(...)
+      - pattern: generateText(...)
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: escapeHtml(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: $SCHEMA.parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: '$EL.innerHTML = $SINK'
+              - pattern: '{__html: $SINK}'
+              - pattern: 'document.write($SINK)'
+          - focus-metavariable: $SINK
+  - id: aishield.js.llm-output.sql-execution
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Model output is executed as SQL"
+    metadata:
+      category: security
+      aishield_category: llm-application-security
+      confidence: MEDIUM
+      cwe: "CWE-89"
+      fix_spec: unsafe-llm-output
+      recommendation: "Use fixed parameterized queries, or a read-only account with an allowlist of tables."
+    pattern-sources:
+      - pattern: $C.chat.completions.create(...)
+      - pattern: $C.responses.create(...)
+      - pattern: $C.messages.create(...)
+      - pattern: $C.generateContent(...)
+      - pattern: generateText(...)
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: escapeHtml(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: $SCHEMA.parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: '$DB.query($SINK, ...)'
+              - pattern: '$DB.$queryRawUnsafe($SINK, ...)'
+          - focus-metavariable: $SINK

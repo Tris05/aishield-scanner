@@ -63,7 +63,7 @@ validate-python:
     - python -m unittest discover -s tests -v
     - python -m aishield.benchmark
     - python -m pip install --no-cache-dir yamllint==1.37.1
-    - yamllint -c .yamllint templates/ai-security.yml rules/ai-security.yml .gitlab-ci.yml
+    - yamllint -c .yamllint templates/ai-security.yml rules/ai-security.yml .gitlab-ci.yml examples/consumer-gitlab-ci.yml
 
 
   rules:
@@ -503,8 +503,8 @@ create-release:
 
       - [Main README](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/README.md)
       - [LLM red-teaming guide](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/docs/LLM-RED-TEAMING.md)
-      - [DAST setup](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/DAST-REDTEAM-SETUP.md)
-      - [Scanner coverage and limitations](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/PHASE2-COVERAGE.md)
+      - [DAST setup](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/docs/DAST-REDTEAM-SETUP.md)
+      - [Scanner coverage and limitations](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/docs/PHASE2-COVERAGE.md)
       - [Environment template](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/.env.example)
       - [GitLab component template](${CI_PROJECT_URL}/-/blob/${CI_COMMIT_TAG}/templates/ai-security.yml)
       EOF

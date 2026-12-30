@@ -64,6 +64,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/opt/aishield \
+    PYTHONSAFEPATH=1 \
     AISECURITY_RULES_FILE=/opt/aishield/rules/ai-security.yml
 
 WORKDIR /opt/aishield
@@ -93,6 +94,7 @@ RUN python -m pip install \
 COPY aishield /opt/aishield/aishield
 COPY rules /opt/aishield/rules
 COPY policy /opt/aishield/policy
+COPY .config /opt/aishield/.config
 
 # Create a non-root runtime user and writable report directory.
 RUN useradd \

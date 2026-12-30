@@ -8,6 +8,21 @@ from typing import Any
 
 SCHEMA_VERSION = "1.1"
 
+# Names the remediation guide that matches a weakness. The dashboard uses it to pick the context
+# it gives to the fix generator, so both repositories must agree on these IDs.
+FIX_SPEC_BY_CWE = {
+    "CWE-22": "path-traversal",
+    "CWE-78": "command-injection",
+    "CWE-79": "unsafe-llm-output",
+    "CWE-89": "sql-injection",
+    "CWE-94": "code-injection",
+    "CWE-95": "code-injection",
+    "CWE-295": "tls-verification",
+    "CWE-502": "unsafe-deserialization",
+    "CWE-798": "hardcoded-secret",
+    "CWE-918": "ssrf",
+}
+
 _EVIDENCE_REDACTORS = (
     re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|client[_-]?secret|password|secret|authorization)\s*[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9_./+=:-]{8,}[\"']?"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -43,7 +58,8 @@ def finding(*, scanner: str, category: str, title: str, description: str,
             recommendation: str = "Review the evidence and apply the documented security control.",
             references: list[str] | None = None, rule_id: str = "",
             vulnerability_id: str = "", package: str = "",
-            installed_version: str = "", fixed_version: str = "", cwe: str = "") -> dict[str, Any]:
+            installed_version: str = "", fixed_version: str = "", cwe: str = "",
+            fix_spec: str = "", end_line: int | None = None) -> dict[str, Any]:
     """Create a versioned, redacted, normalized finding used by every scanner module."""
     sev = severity.lower()
     if sev not in {"critical", "high", "medium", "low", "info"}:
@@ -95,6 +111,8 @@ def finding(*, scanner: str, category: str, title: str, description: str,
         "confidence": conf,
         "path": relpath,
         "line": line,
+        "end_line": end_line or line,
+        "fix_spec": fix_spec or FIX_SPEC_BY_CWE.get(cwe, ""),
         "evidence": safe_evidence,
         "recommendation": recommendation,
         "references": references or [],

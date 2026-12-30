@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -86,6 +87,32 @@ STAGE_CAPABILITIES: dict[str, list[str]] = {
 }
 
 
+PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
+SECRET_NAME = re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS)$", re.I)
+# Never needed by any scanner, including the red-team stage.
+INFRASTRUCTURE_SECRETS = {
+    "AISECURITY_UPLOAD_TOKEN", "AISECURITY_REPOSITORY_TOKEN", "CI_JOB_TOKEN", "CI_REGISTRY_PASSWORD",
+    "CI_DEPLOY_PASSWORD", "CI_DEPENDENCY_PROXY_PASSWORD", "CI_REPOSITORY_URL",
+}
+
+
+def stage_environment(name: str) -> dict[str, str]:
+    """Environment for one stage: no credentials it does not need, no imports from the scanned repo."""
+    env = {}
+    for key, value in os.environ.items():
+        if key in INFRASTRUCTURE_SECRETS:
+            continue
+        # Only the red-team stage talks to a model provider. Trivy/Semgrep may use their own login.
+        if name != "redteam" and SECRET_NAME.search(key) and not key.startswith(("TRIVY_", "SEMGREP_")):
+            continue
+        env[key] = value
+    # Without this, `python -m` puts the current folder (the scanned project) first on the import
+    # path, and a file named requests.py there would run inside the scanner.
+    env["PYTHONSAFEPATH"] = "1"
+    env["PYTHONPATH"] = PACKAGE_PARENT
+    return env
+
+
 def _run_module(name: str) -> dict[str, Any]:
     started = time.monotonic()
     try:
@@ -97,6 +124,7 @@ def _run_module(name: str) -> dict[str, Any]:
             capture_output=True,
             check=False,
             timeout=STAGE_TIMEOUT,
+            env=stage_environment(name),
         )
         if proc.stdout:
             print(f"\n===== AIShield stage: {name} (stdout) =====\n{proc.stdout.rstrip()}", flush=True)
@@ -246,10 +274,10 @@ def _coverage_matrix(inventory: dict[str, Any] | None, outcomes: list[dict[str, 
         {"id": "iac-and-ci-misconfiguration", "status": "partial", "scanners": ["Trivy misconfiguration"], "note": "Not every provider-specific policy or CI configuration rule is covered."},
         {"id": "unsafe-model-artifacts", "status": "conditional" if models_detected else "not_applicable", "scanners": ["ModelScan", "file hashing/metadata"], "note": "Only supported formats and bounded artifact sizes are inspected; unknown binary formats are not proven safe."},
         {"id": "dataset-privacy-and-integrity", "status": "conditional" if datasets_detected else "not_applicable", "scanners": ["AIShield bounded dataset checks"], "note": "Heuristic pattern checks do not establish regulatory compliance and cannot detect every semantic or near-duplicate leak."},
-        {"id": "llm-prompt-injection-and-jailbreak", "status": ("conditional" if llm_detected and redteam_enabled else "static-only" if llm_detected else "not_detected"), "scanners": ["AIShield static checks", "opt-in authorized red team"], "note": "Runtime prompt-injection/jailbreak tests run only when explicitly authorized and a valid target is configured."},
+        {"id": "llm-prompt-injection-and-jailbreak", "status": ("conditional" if llm_detected and redteam_enabled else "static-only" if llm_detected else "not_detected"), "scanners": ["AIShield static checks", "opt-in authorized red team"], "note": "Python data flow is followed within one file; JavaScript/TypeScript through Semgrep taint rules. Live tests run only when enabled, against the application's model or a running endpoint."},
         {"id": "rag-agent-tools-and-mcp", "status": "partial" if llm_detected else "not_detected", "scanners": ["AIShield LLM heuristics", "MCP static checks"], "note": "Static heuristics do not prove authorization, tenant isolation, retrieval ACLs or tool execution safety."},
-        {"id": "ai-data-leakage-and-misuse", "status": "partial", "scanners": ["dataset pattern checks", "opt-in red-team canary tests"], "note": "No universal AI misuse classifier; runtime coverage requires a controlled test endpoint and synthetic canaries."},
-        {"id": "api-and-web-dast", "status": ("conditional" if dast_enabled else "disabled"), "scanners": ["OWASP ZAP Baseline passive scan (separate opt-in job)"], "note": "Opt-in passive DAST runs in a separate job and publishes its own normalized report. It requires an explicitly allowlisted running web/API target, does not perform active attacks, and does not prove complete API coverage."},
+        {"id": "ai-data-leakage-and-misuse", "status": "partial", "scanners": ["dataset pattern checks", "opt-in red-team canary tests"], "note": "No universal AI misuse classifier. Live tests plant made-up private data in the model's context, or look for a synthetic canary in a running application."},
+        {"id": "api-and-web-dast", "status": ("conditional" if dast_enabled else "disabled"), "scanners": ["OWASP ZAP Baseline passive scan (separate opt-in job)"], "note": "Opt-in passive DAST runs in a separate job whose results are merged into this report. It requires an explicitly allowlisted running web/API target, does not perform active attacks, and does not prove complete API coverage."},
         {"id": "license-and-provenance", "status": "partial", "scanners": ["Trivy license indicators", "CycloneDX SBOM", "scan metadata"], "note": "Policy-specific license review and signed provenance/attestation verification are not complete in Phase 2."},
     ]
     for entry in entries:
@@ -267,6 +295,7 @@ def _coverage_matrix(inventory: dict[str, Any] | None, outcomes: list[dict[str, 
             "api-and-web-dast": [],
             "license-and-provenance": ["sbom", "infrastructure_scan", "metadata"],
         }[entry["id"]] if x in by_module]
+        # Status reported by each stage that contributes to this category.
         entry["stage_status"] = {x["module"]: x.get("scan_status", x.get("status", "unknown")) for x in relevant}
     return {
         "schema_version": "1.0",
@@ -318,7 +347,9 @@ def main() -> int:
                 )
         outcomes.extend(scan_outcomes[x] for x in SCAN_STAGES)
 
-    _enrich_scan_status(outcomes, out_dir)
+    missing_reports = _enrich_scan_status(outcomes, out_dir)
+    if missing_reports:
+        write_stage("stage-error-missing-reports", missing_reports, {"status": "incomplete"})
     coverage = _coverage_matrix(inventory, outcomes)
     execution_summary = _execution_summary(outcomes)
     status_payload = {
@@ -334,7 +365,7 @@ def main() -> int:
     write_stage("orchestration", [], status_payload)
 
     # Generate the user-facing report once. Findings do not fail the job unless an explicit policy is configured.
-    final_report = subprocess.run([sys.executable, "-m", "aishield.report"], text=True, check=False)
+    final_report = subprocess.run([sys.executable, "-m", "aishield.report"], text=True, check=False, env=stage_environment("report"))
     return final_report.returncode
 
 
