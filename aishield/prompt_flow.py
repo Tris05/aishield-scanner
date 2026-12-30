@@ -1,14 +1,22 @@
 """Static prompt-injection analysis for Python source.
 
-Follows untrusted data through assignments, string building and calls between functions of one
-file, and reports where it reaches a model instruction, or where model output reaches a dangerous
-operation. Source is parsed, never executed. Flows that cross files are not followed.
+Follows untrusted data through assignments, string building and function calls, also into other
+files of the project through imports. Reports where it reaches a model instruction, or where model
+output reaches a dangerous operation. Source is parsed, never executed.
+
+How it works: every file is walked repeatedly until nothing new is learned. Each walk records which
+labels (user input, external content, model output) arrive in function parameters and which labels
+functions return. Return values are kept relative to the parameters ("@name"), so that a helper
+used for both safe and unsafe text does not mix up its callers.
 """
 from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Any, NamedTuple
 
 USER, EXTERNAL, MODEL = "user input", "external content", "model output"
 MIXED = "mixed"  # placed inside a longer literal text, i.e. next to instructions
@@ -41,6 +49,9 @@ RETRIEVAL_FILTERS = {"filter", "where", "namespace", "filters", "query_filter", 
 
 
 MAX_STEPS = 3_000_000  # per file; ordinary files need a few thousand
+MAX_PROJECT_STEPS = 40_000_000
+MAX_PASSES = 25  # walks per file
+MAX_PROJECT_BYTES = 20_000_000  # source kept in memory at once; the rest is analyzed file by file
 MAX_TEXT = 20_000
 
 
@@ -60,6 +71,7 @@ class Issue:
     fix_spec: str
     description: str
     recommendation: str
+    trace: tuple[str, ...] = ()  # calls in other files that carry the data here, outermost first
 
 
 @dataclass(frozen=True)
@@ -73,6 +85,13 @@ class Analysis:
     issues: list[Issue] = field(default_factory=list)
     system_prompts: list[SystemPrompt] = field(default_factory=list)
     has_llm_call: bool = False
+
+
+@dataclass
+class ProjectAnalysis:
+    files: dict[str, Analysis] = field(default_factory=dict)
+    failed: dict[str, Exception] = field(default_factory=dict)  # not analyzed at all
+    partial: set[str] = field(default_factory=set)  # analyzed, but calls from other files may be missing
 
 
 RULES = {
@@ -139,50 +158,306 @@ def dotted(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
+def names_in_target(node: ast.AST) -> list[str]:
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return [name for item in node.elts for name in names_in_target(item)]
+    return [node.id] if isinstance(node, ast.Name) else []
+
+
 def literal(node: ast.AST | None) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
+RULE_LABEL = {"direct": USER, "mixed": USER, "indirect": EXTERNAL, "indirect-system": EXTERNAL}  # others: MODEL
+FRAMEWORK_TYPES = {"Request", "HttpRequest", "WebSocket", "Response", "BackgroundTasks", "Session", "AsyncSession"}
+INJECTED = {"Depends", "Security"}
+
+
+class Ref(NamedTuple):
+    """A name resolved to its definition: kind is module, function, class or var."""
+    kind: str
+    owner: "_Analyzer"
+    name: str
+
+
 class _Analyzer:
-    def __init__(self, tree: ast.Module):
-        self.tree = tree
-        self.functions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    """One file of the project."""
+
+    def __init__(self, project: "_Project", path: str, tree: ast.Module):
+        self.project, self.path, self.tree = project, path, tree
+        self.functions: dict[str, Any] = {}  # methods are stored as Class.method
+        self.class_of: dict[str, str | None] = {}
+        self.classes: dict[str, ast.ClassDef] = {}
+        self.top_names: set[str] = set()
+        self.import_nodes: list[ast.Import | ast.ImportFrom] = []
+        self.collect()
+        self.by_simple: dict[str, list[str]] = {}
+        for name in self.functions:
+            self.by_simple.setdefault(name.rsplit(".", 1)[-1], []).append(name)
+        self.import_names = {(a.asname or a.name) for n in self.import_nodes for a in n.names}
+        self.imports: dict[str, tuple[_Analyzer, str | None]] = {}
+        self.stars: list[_Analyzer] = []
+        self.resolved: dict[str, Ref | None] = {}
+        self.users: set[_Analyzer] = set()  # files that depend on what is learned about this one
+
         self.params: dict[str, dict[str, Labels]] = {name: {} for name in self.functions}
         self.param_texts: dict[str, dict[str, set[str]]] = {name: {} for name in self.functions}
         self.returns: dict[str, Labels] = {name: NONE for name in self.functions}
+        self.return_texts: dict[str, str] = {}
+        self.origins: dict[tuple[str, str], tuple[_Analyzer, str | None, int]] = {}
+        self.types: dict[tuple[str | None, str], Ref] = {}
         self.globals: dict[str, Labels] = {}
         self.constants: dict[str, str] = {}
-        self.issues: dict[tuple[str, int], Issue] = {}
+        self.module_constants: dict[str, str] = {}
+        self.issues: dict[tuple[str, int], tuple[Issue, str | None, str]] = {}
         self.prompts: dict[str, SystemPrompt] = {}
         self.has_llm_call = False
         self.loop_depth = 0
         self.steps = 0
+        self.passes = 0
         self.changed = False
         self.current: str | None = None
 
+    # -- names and imports -------------------------------------------------------------------
+    def collect(self) -> None:
+        queue: deque[tuple[ast.AST, str | None, bool]] = deque([(self.tree, None, True)])
+        while queue:  # breadth first, so a nested function never replaces a top-level one
+            parent, owner, top = queue.popleft()
+            for node in ast.iter_child_nodes(parent):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    name = f"{owner}.{node.name}" if owner else node.name
+                    if name not in self.functions:
+                        self.functions[name], self.class_of[name] = node, owner
+                    queue.append((node, None, False))
+                elif isinstance(node, ast.ClassDef):
+                    self.classes.setdefault(node.name, node)
+                    queue.append((node, node.name, False))
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    self.import_nodes.append(node)
+                elif isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+                    names = [n for target in targets for n in names_in_target(target)]
+                    if top:
+                        self.top_names.update(names)
+                    elif owner:
+                        self.top_names.update(f"{owner}.{n}" for n in names)
+                    queue.append((node, owner, top))
+
+    def link(self) -> None:
+        """Connect imports to files of the project. Imports of installed packages stay unresolved."""
+        for node in self.import_nodes:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if target := self.project.module(self.path, alias.name, 0):
+                        self.imports[alias.asname or alias.name] = (target, None)
+                continue
+            base = self.project.module(self.path, node.module or "", node.level)
+            for alias in node.names:
+                if alias.name == "*":
+                    if base:
+                        self.stars.append(base)
+                    continue
+                if not (base and base.defines(alias.name)):
+                    submodule = self.project.module(self.path, f"{node.module}.{alias.name}" if node.module else alias.name, node.level)
+                    if submodule:
+                        self.imports[alias.asname or alias.name] = (submodule, None)
+                        continue
+                if base:
+                    self.imports[alias.asname or alias.name] = (base, alias.name)
+
+    def defines(self, name: str) -> bool:
+        return name in self.functions or name in self.classes or name in self.top_names or name in self.import_names
+
+    def symbol(self, name: str, depth: int = 0) -> Ref | None:
+        if depth > 8:  # circular re-exports
+            return None
+        if name in self.resolved:
+            return self.resolved[name]
+        ref = None
+        if name in self.functions:
+            ref = Ref("function", self, name)
+        elif name in self.classes:
+            ref = Ref("class", self, name)
+        elif name in self.imports:
+            target, original = self.imports[name]
+            ref = Ref("module", target, "") if original is None else target.symbol(original, depth + 1)
+        elif name in self.top_names:
+            ref = Ref("var", self, name)
+        else:
+            for star in self.stars:
+                if ref := star.symbol(name, depth + 1):
+                    break
+        if depth == 0:
+            self.resolved[name] = ref
+        return ref
+
+    def member(self, ref: Ref | None, name: str) -> Ref | None:
+        if ref is None:
+            return None
+        ref.owner.users.add(self)
+        if ref.kind == "module":
+            return ref.owner.symbol(name)
+        if ref.kind == "var":
+            ref = ref.owner.types.get((None, ref.name))
+        return ref.owner.class_member(ref.name, name) if ref and ref.kind == "class" else None
+
+    def class_member(self, class_name: str, name: str, depth: int = 0) -> Ref | None:
+        qualified = f"{class_name}.{name}"
+        if qualified in self.functions:
+            return Ref("function", self, qualified)
+        if qualified in self.top_names:
+            return Ref("var", self, qualified)
+        for base in self.classes[class_name].bases if depth < 8 else []:
+            ref = self.lookup(dotted(base))
+            if ref and ref.kind == "class" and (found := ref.owner.class_member(ref.name, name, depth + 1)):
+                return found
+        return None
+
+    def lookup(self, name: str) -> Ref | None:
+        """Resolve a dotted name such as ask, services.chat.ask, Service.ask, service.ask or self.ask."""
+        parts = name.split(".")
+        ref: Ref | None = None
+        for end in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:end])
+            if known := self.types.get((self.current, prefix)) or self.types.get((None, prefix)):
+                ref = known if end < len(parts) else None  # an instance; the name itself is not a definition
+            elif prefix in {"self", "cls"} and self.current and self.class_of[self.current]:
+                ref = Ref("class", self, self.class_of[self.current])
+            elif end == 1 or prefix in self.imports:
+                ref = self.symbol(prefix)
+            else:
+                continue
+            for part in parts[end:]:
+                ref = self.member(ref, part)
+            break
+        if ref:
+            ref.owner.users.add(self)
+        return ref
+
+    def called(self, node: ast.Call) -> Ref | None:
+        """The project's own function or class that a call refers to, if that is certain."""
+        name = dotted(node.func)
+        if not isinstance(node.func, (ast.Name, ast.Attribute)) or (isinstance(node.func, ast.Attribute) and "." not in name):
+            return None
+        ref = self.lookup(name)
+        return ref if ref and ref.kind in {"function", "class"} else None
+
+    def annotated_class(self, node: ast.AST | None) -> Ref | None:
+        if isinstance(node, ast.Subscript):  # Optional[X], Annotated[X, ...]
+            inner = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) and node.slice.elts else node.slice
+            return self.annotated_class(inner) if dotted(node.value).rsplit(".", 1)[-1] in {"Optional", "Annotated"} else None
+        if isinstance(node, ast.BinOp):  # X | None
+            return self.annotated_class(node.left)
+        name = literal(node) or (dotted(node) if isinstance(node, (ast.Name, ast.Attribute)) else "")
+        ref = self.lookup(name) if name else None
+        return ref if ref and ref.kind == "class" else None
+
+    def value_class(self, node: ast.AST) -> Ref | None:
+        """Class of the object that an expression creates, as far as the code states it."""
+        if isinstance(node, ast.Await):
+            node = node.value
+        if isinstance(node, ast.Call):
+            ref = self.called(node)
+            if ref and ref.kind == "function":
+                return ref.owner.annotated_class(ref.owner.functions[ref.name].returns)
+            return ref
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            name = dotted(node)
+            known = self.types.get((self.current, name)) or self.types.get((None, name))
+            if not known and (ref := self.lookup(name)) and ref.kind == "var":
+                known = ref.owner.types.get((None, ref.name))
+            return known
+        return None
+
     # -- driver ------------------------------------------------------------------------------
-    def run(self) -> Analysis:
-        for _ in range(6):  # labels only grow, so this settles quickly; the cap bounds odd input
-            self.changed = False
-            self.current = None
-            self.block(self.tree.body, self.globals)
-            for name, node in self.functions.items():
-                self.function(name, node)
-            if not self.changed:
+    def walk(self) -> None:
+        """One pass over the file."""
+        before = (dict(self.globals), dict(self.module_constants), {k: v for k, v in self.types.items() if k[0] is None})
+        self.current = None
+        # Start afresh, or text such as "version = version + 'x'" would grow with every pass.
+        self.constants = {k: v for k, v in self.constants.items() if k.startswith("self.")}
+        self.module_constants = {}
+        self.block(self.tree.body, self.globals)
+        for name, node in self.functions.items():
+            self.function(name, node)
+        if before != (self.globals, self.module_constants, {k: v for k, v in self.types.items() if k[0] is None}):
+            self.learned()
+
+    def learned(self) -> None:
+        """Something other code can depend on is new: walk this file and its users again."""
+        self.changed = True
+        self.project.schedule(self, *self.users)
+
+    def result(self) -> Analysis:
+        found = [replace(issue, trace=self.trace(function, label)) for issue, function, label in self.issues.values()]
+        return Analysis(sorted(found, key=lambda i: (i.line, i.rule_id)), list(self.prompts.values()), self.has_llm_call)
+
+    def trace(self, function: str | None, label: str) -> tuple[str, ...]:
+        """Calls that bring this kind of data into the function. Empty if all of it stays in one file."""
+        steps: list[str] = []
+        crosses, seen, where = False, set(), self
+        while function and (where, function) not in seen and len(seen) < 10:
+            seen.add((where, function))
+            origin = where.origins.get((function, label))
+            if not origin:
                 break
-        ordered = sorted(self.issues.values(), key=lambda i: (i.line, i.rule_id))
-        return Analysis(ordered, list(self.prompts.values()), self.has_llm_call)
+            caller, caller_function, line = origin
+            crosses = crosses or caller is not where
+            steps.append(f"{caller.path}:{line}")
+            where, function = caller, caller_function
+        return tuple(reversed(steps)) if crosses else ()
 
     def function(self, name: str, node) -> None:
         env = dict(self.globals)
-        env.update(self.params[name])
-        if self.is_route(node):
-            for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
-                if arg.arg not in {"self", "cls", "request", "req", "db", "session", "response", "websocket"}:
-                    env[arg.arg] = env.get(arg.arg, NONE) | {USER}
+        arguments = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+        route = self.is_route(node)
+        defaults = dict(zip([a.arg for a in [*node.args.posonlyargs, *node.args.args]][::-1], node.args.defaults[::-1]))
+        defaults.update({a.arg: d for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults) if d})
+        for arg in arguments:
+            if arg.arg in {"self", "cls"}:
+                continue
+            env[arg.arg] = frozenset({"@" + arg.arg})
+            if known := self.annotated_class(arg.annotation):
+                self.types[(name, arg.arg)] = known
+            if route and self.from_client(arg, defaults.get(arg.arg)):
+                env[arg.arg] |= {USER}
         outer, self.current = self.current, name
         self.block(node.body, env)
         self.current = outer
+
+    @staticmethod
+    def from_client(arg: ast.arg, default: ast.AST | None) -> bool:
+        """True if a web framework fills this route parameter from the request."""
+        if arg.arg in {"db", "session", "response", "websocket"}:
+            return False
+        parts = [default, *(arg.annotation.slice.elts if isinstance(arg.annotation, ast.Subscript) and isinstance(arg.annotation.slice, ast.Tuple) else [])]
+        if any(isinstance(p, ast.Call) and dotted(p.func).rsplit(".", 1)[-1] in INJECTED for p in parts):
+            return False
+        kind = dotted(arg.annotation).rsplit(".", 1)[-1] if arg.annotation is not None else ""
+        if arg.arg in {"request", "req"}:  # the framework's object, unless it is declared as a data model
+            return bool(kind) and kind not in FRAMEWORK_TYPES
+        return kind not in FRAMEWORK_TYPES
+
+    def full(self, labels: Labels) -> Labels:
+        """Replace parameter references by the labels that any caller passes in."""
+        if self.current is None:
+            return labels
+        known = self.params[self.current]
+        for label in labels:
+            if label[0] == "@":
+                labels = (labels - {label}) | known.get(label[1:], NONE)
+        return labels
+
+    def add_return(self, node: ast.AST, labels: Labels) -> None:
+        if not self.current:
+            return
+        text = self.prompt_text(node)
+        if text and self.current not in self.return_texts:
+            self.return_texts[self.current] = text
+            self.learned()
+        if not labels <= self.returns[self.current]:
+            self.returns[self.current] |= labels
+            self.learned()
 
     @staticmethod
     def is_route(node) -> bool:
@@ -195,8 +470,9 @@ class _Analyzer:
     def report(self, rule: str, node: ast.AST) -> None:
         rule_id, title, severity, confidence, cwe, spec, description, recommendation = RULES[rule]
         line = getattr(node, "lineno", 1)
-        self.issues.setdefault((rule_id, line), Issue(rule_id, title, line, getattr(node, "end_lineno", line) or line,
-                                                      severity, confidence, cwe, spec, description, recommendation))
+        self.issues.setdefault((rule_id, line), (Issue(rule_id, title, line, getattr(node, "end_lineno", line) or line,
+                                                       severity, confidence, cwe, spec, description, recommendation),
+                                                 self.current, RULE_LABEL.get(rule, MODEL)))
 
     # -- statements --------------------------------------------------------------------------
     def block(self, body: list[ast.stmt], env: dict[str, Labels]) -> None:
@@ -208,6 +484,11 @@ class _Analyzer:
             return
         if isinstance(node, ast.ClassDef):
             self.block(node.body, env)
+            for item in node.body:  # class attributes such as SYSTEM_PROMPT = "..."
+                if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value is not None and (text := self.prompt_text(item.value)):
+                    for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                        for name in names_in_target(target):
+                            self.module_constants[f"{node.name}.{name}"] = text
         elif isinstance(node, ast.Assign):
             labels = self.expr(node.value, env)
             for target in node.targets:
@@ -219,11 +500,9 @@ class _Analyzer:
             self.assign(node.target, labels, env, None)
         elif isinstance(node, ast.Return) and node.value is not None:
             labels = self.expr(node.value, env)
-            if MODEL in labels and self.builds_html(node.value):
+            if MODEL in self.full(labels) and self.builds_html(node.value):
                 self.report("output-html", node)
-            if self.current and not labels <= self.returns[self.current]:
-                self.returns[self.current] |= labels
-                self.changed = True
+            self.add_return(node.value, labels)
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             self.assign(node.target, self.expr(node.iter, env), env, None)
             self.loop(node.body, env)
@@ -286,8 +565,16 @@ class _Analyzer:
             text = self.prompt_text(value)
             if text:
                 self.constants[name] = text
-        if name.startswith("self.") and not labels <= self.globals.get(name, NONE):
-            self.globals[name] = self.globals.get(name, NONE) | labels
+                if self.current is None:
+                    self.module_constants[name] = text
+            scope = None if name.startswith("self.") else self.current
+            # The first class wins. Switching between two would never settle.
+            if (scope, name) not in self.types and (known := self.value_class(value)):
+                self.types[(scope, name)] = known
+                self.learned()
+        shared = self.full(labels)
+        if name.startswith("self.") and not shared <= self.globals.get(name, NONE):
+            self.globals[name] = self.globals.get(name, NONE) | shared
             self.changed = True
 
     # -- expressions -------------------------------------------------------------------------
@@ -298,7 +585,7 @@ class _Analyzer:
         if node is None or isinstance(node, ast.Constant):
             return NONE
         if isinstance(node, ast.Name):
-            return env.get(node.id, NONE)
+            return env[node.id] if node.id in env else self.imported_labels(node.id)
         if isinstance(node, ast.Attribute):
             name = dotted(node)
             root = name.split(".", 1)[0]
@@ -306,7 +593,11 @@ class _Analyzer:
                 return frozenset({USER})
             if name == "sys.argv":
                 return frozenset({USER})
-            return env.get(name, NONE) | self.expr(node.value, env)
+            return env.get(name, NONE) | self.expr(node.value, env) | (self.imported_labels(name) if root in self.imports else NONE)
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            if node.value is not None:
+                self.add_return(node.value, self.expr(node.value, env))
+            return NONE
         if isinstance(node, ast.Call):
             return self.call(node, env)
         if isinstance(node, ast.JoinedStr):
@@ -347,9 +638,13 @@ class _Analyzer:
             labels |= self.expr(child, env)
         return labels
 
+    def imported_labels(self, name: str) -> Labels:
+        ref = self.lookup(name)
+        return ref.owner.globals.get(ref.name, NONE) if ref and ref.kind == "var" and ref.owner is not self else NONE
+
     @staticmethod
     def mix(labels: Labels, text: str) -> Labels:
-        if labels & UNTRUSTED and len(re.findall(r"[A-Za-z]{2,}", text)) >= 4:
+        if any(label in UNTRUSTED or label[0] == "@" for label in labels) and len(re.findall(r"[A-Za-z]{2,}", text)) >= 4:
             return labels | {MIXED}
         return labels
 
@@ -367,6 +662,7 @@ class _Analyzer:
         return labels
 
     def system_position(self, node: ast.AST, labels: Labels) -> None:
+        labels = self.full(labels)
         if USER in labels:
             self.report("direct", node)
         if EXTERNAL in labels:
@@ -395,6 +691,10 @@ class _Analyzer:
         arguments = frozenset().union(NONE, *positional, *keywords.values())
         first = positional[0] if positional else NONE
 
+        own = self.called(node)
+        if own:
+            # The project's own code is known, so there is no need to guess from the name.
+            return self.call_own(own, node, positional, keywords, arguments, SANITIZER.search(method or name) is not None)
         if self.is_llm_call(node):
             self.has_llm_call = True
             self.check_prompt(node, positional, keywords)
@@ -407,12 +707,12 @@ class _Analyzer:
             if keyword.arg in {"system_instruction", "system_prompt"}:
                 self.system_position(keyword.value, keywords[keyword.arg])
 
-        self.check_sinks(node, name, method, owner, first, keywords)
+        self.check_sinks(node, name, method, owner, self.full(first), {k: self.full(v) for k, v in keywords.items()})
         # globals()[choice](...) or getattr(module, choice)(...)
         target = node.func
-        if isinstance(target, ast.Subscript) and dotted(target.value) in {"globals", "locals"} and MODEL in self.expr(target.slice, env):
+        if isinstance(target, ast.Subscript) and dotted(target.value) in {"globals", "locals"} and MODEL in self.full(self.expr(target.slice, env)):
             self.report("tool-dispatch", node)
-        elif isinstance(target, ast.Call) and dotted(target.func) == "getattr" and len(target.args) > 1 and MODEL in self.expr(target.args[1], env):
+        elif isinstance(target, ast.Call) and dotted(target.func) == "getattr" and len(target.args) > 1 and MODEL in self.full(self.expr(target.args[1], env)):
             self.report("tool-dispatch", node)
 
         root = name.split(".", 1)[0]
@@ -431,9 +731,8 @@ class _Analyzer:
             return frozenset({EXTERNAL}) if "r" in (mode or "r") else NONE
         if name in SAFE_BUILTINS or SANITIZER.search(method or name):
             return NONE
-        if method in self.functions:
-            self.pass_arguments(method, node, positional, keywords)
-            return self.returns[method]
+        if len(self.by_simple.get(method, ())) == 1:  # object of unknown type, but only one candidate here
+            return self.call_own(Ref("function", self, self.by_simple[method][0]), node, positional, keywords, arguments, False)
         if method in {"append", "extend", "insert", "add", "update"} and owner:
             merged = env.get(owner, NONE) | arguments
             env[owner] = merged
@@ -442,22 +741,58 @@ class _Analyzer:
             return self.mix(receiver | arguments, self.prompt_text(node.func.value) or "")
         return receiver | arguments
 
-    def pass_arguments(self, name: str, node: ast.Call, positional: list[Labels], keywords: dict[str, Labels]) -> None:
-        spec = self.functions[name].args
+    def call_own(self, ref: Ref, node: ast.Call, positional: list[Labels], keywords: dict[str, Labels], arguments: Labels, sanitizer: bool) -> Labels:
+        """Hand the arguments to a function of the project and return the labels of its result."""
+        result = arguments
+        if ref.kind == "class":
+            constructor = ref.owner.class_member(ref.name, "__init__")
+            if not constructor or constructor.kind != "function":
+                return arguments  # data class: carries what was put in
+            ref = constructor
+            is_class = True
+        else:
+            is_class = False
+        target = ref.owner
+        target.users.add(self)
+        spec = target.functions[ref.name].args
         names = [a.arg for a in [*spec.posonlyargs, *spec.args]]
         if names and names[0] in {"self", "cls"}:
             names = names[1:]
         known = set(names) | {a.arg for a in spec.kwonlyargs}
-        for param, value in [*zip(names, node.args), *[(k.arg, k.value) for k in node.keywords]]:
+        unpacked = "**" in keywords or any(isinstance(a, ast.Starred) for a in node.args)
+        plain = next((i for i, a in enumerate(node.args) if isinstance(a, ast.Starred)), len(node.args))
+        passed = {p: (value, labels) for p, value, labels in [
+            *zip(names, node.args[:plain], positional), *[(k.arg, k.value, keywords[k.arg]) for k in node.keywords if k.arg in known]]}
+
+        news = False
+        params, texts = target.params[ref.name], target.param_texts[ref.name]
+        for param, (value, labels) in passed.items():
+            labels = self.full(labels)
+            if not labels <= params.get(param, NONE):
+                params[param] = params.get(param, NONE) | labels
+                news = True
+                for label in labels:
+                    target.origins.setdefault((ref.name, label), (self, self.current, getattr(node, "lineno", 1)))
             text = self.prompt_text(value)
-            seen = self.param_texts[name].setdefault(param, set()) if param in known else None
-            if text and seen is not None and text not in seen and len(seen) < 10:
+            seen = texts.setdefault(param, set())
+            if text and text not in seen and len(seen) < 10:
                 seen.add(text)
-                self.changed = True
-        for param, labels in [*zip(names, positional), *keywords.items()]:
-            if param in known and not labels <= self.params[name].get(param, NONE):
-                self.params[name][param] = self.params[name].get(param, NONE) | labels
-                self.changed = True
+                news = True
+        if news:
+            self.project.schedule(target)
+        if is_class:
+            return result
+        if sanitizer:
+            return NONE
+        result = NONE
+        for label in target.returns[ref.name]:
+            if label[0] != "@":
+                result |= {label}
+            elif label[1:] in passed:
+                result |= passed[label[1:]][1]
+            elif unpacked:
+                result |= arguments
+        return result
 
     def check_prompt(self, node: ast.Call, positional: list[Labels], keywords: dict[str, Labels]) -> None:
         for keyword in node.keywords:
@@ -467,7 +802,7 @@ class _Analyzer:
         separated = bool(SYSTEM_KEYWORDS & set(keywords)) or any(
             isinstance(n, ast.Dict) and any(literal(v) in SYSTEM_ROLES for v in n.values) for n in ast.walk(node))
         rest = [labels for key, labels in keywords.items() if key in USER_KEYWORDS | {"messages"}] + positional
-        for labels in rest:
+        for labels in map(self.full, rest):
             if MIXED in labels and EXTERNAL in labels:
                 self.report("indirect", node)
             elif MIXED in labels and USER in labels and not separated:
@@ -503,7 +838,7 @@ class _Analyzer:
         if value is not None:
             return value
         if isinstance(node, (ast.Name, ast.Attribute)):
-            return self.constants.get(dotted(node))
+            return self.named_text(dotted(node))
         if isinstance(node, ast.JoinedStr):
             parts = []
             for part in node.values:
@@ -519,17 +854,136 @@ class _Analyzer:
             return (left if left is not None else placeholder) + (right if right is not None else placeholder)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"format", "strip", "dedent"}:
             return self.prompt_text(node.func.value if node.func.attr != "dedent" else (node.args or [None])[0], placeholder)
+        if isinstance(node, ast.Call) and (ref := self.called(node)) and ref.kind == "function":
+            return ref.owner.return_texts.get(ref.name)
         return None
+
+    def named_text(self, name: str) -> str | None:
+        if name in self.constants:
+            return self.constants[name]
+        ref = self.lookup(name)
+        return ref.owner.module_constants.get(ref.name) if ref and ref.kind == "var" else None
 
     def builds_html(self, node: ast.AST) -> bool:
         text = self.prompt_text(node, "") if isinstance(node, (ast.JoinedStr, ast.BinOp)) else None
         return bool(text and re.search(r"<\s*[a-zA-Z][^>]*>", text))
 
 
+class _Project:
+    def __init__(self, sources: dict[str, str]):
+        self.failed: dict[str, Exception] = {}
+        self.partial: set[str] = set()
+        self.files: dict[str, _Analyzer] = {}
+        self.queue: deque[_Analyzer] = deque()
+        self.waiting: set[_Analyzer] = set()
+        for path, source in sources.items():
+            try:
+                self.files[path] = _Analyzer(self, path, ast.parse(source))
+            except RecursionError:
+                self.failed[path] = AnalysisLimit("the file contains too deeply nested expressions")
+            except (SyntaxError, ValueError) as exc:
+                self.failed[path] = exc
+        self.by_name: dict[str, list[str]] = {}
+        for path in self.files:
+            self.by_name.setdefault(self.module_parts(path)[-1:][0] if self.module_parts(path) else "", []).append(path)
+        for analyzer in self.files.values():
+            analyzer.link()
+
+    @staticmethod
+    def module_parts(path: str) -> list[str]:
+        parts = list(PurePosixPath(path).with_suffix("").parts)
+        return parts[:-1] if parts and parts[-1] == "__init__" else parts
+
+    def module(self, importer: str, name: str, level: int) -> _Analyzer | None:
+        """Find the project file for an import, the way Python would from the usual source roots."""
+        wanted = name.split(".") if name else []
+        folder = list(PurePosixPath(importer).parts[:-1])
+        if level:
+            if level - 1 > len(folder):
+                return None
+            return self.at([*folder[:len(folder) - level + 1], *wanted], importer)
+        if not wanted:
+            return None
+        for end in range(len(folder), -1, -1):
+            if found := self.at([*folder[:end], *wanted], importer) or self.at([*folder[:end], "src", *wanted], importer):
+                return found
+        if len(wanted) > 1:  # an unusual source root: accept it only if there is no doubt
+            matches = [p for p in self.by_name.get(wanted[-1], []) if self.module_parts(p)[-len(wanted):] == wanted]
+            if len(matches) == 1 and matches[0] != importer:
+                return self.files[matches[0]]
+        return None
+
+    def at(self, parts: list[str], importer: str) -> _Analyzer | None:
+        base = "/".join(parts)
+        for path in (f"{base}.py", f"{base}/__init__.py" if base else "__init__.py"):
+            if path in self.files and path != importer:
+                return self.files[path]
+        return None
+
+    def schedule(self, *analyzers: _Analyzer) -> None:
+        for analyzer in analyzers:
+            if analyzer not in self.waiting and analyzer.path not in self.failed:
+                self.waiting.add(analyzer)
+                self.queue.append(analyzer)
+
+    def run(self) -> ProjectAnalysis:
+        self.schedule(*self.files.values())
+        spent = 0
+        while self.queue:
+            analyzer = self.queue.popleft()
+            self.waiting.discard(analyzer)
+            if analyzer.path in self.failed:
+                continue
+            if analyzer.passes and (analyzer.passes >= MAX_PASSES or spent > MAX_PROJECT_STEPS):
+                self.partial.add(analyzer.path)
+                continue
+            before = analyzer.steps
+            analyzer.passes += 1
+            analyzer.changed = False
+            try:
+                analyzer.walk()
+            except AnalysisLimit as exc:
+                self.failed[analyzer.path] = exc
+            except RecursionError:
+                self.failed[analyzer.path] = AnalysisLimit("the file contains too deeply nested expressions")
+            spent += analyzer.steps - before
+            if analyzer.changed:
+                self.schedule(analyzer)
+        results = {path: a.result() for path, a in self.files.items() if path not in self.failed}
+        return ProjectAnalysis(results, self.failed, self.partial - set(self.failed))
+
+
+def analyze_project(sources: dict[str, str]) -> ProjectAnalysis:
+    """Analyze Python files together. Keys are paths relative to the repository, with forward slashes."""
+    together, alone, size = {}, {}, 0
+    for path, source in sources.items():
+        size += len(source)
+        (together if size <= MAX_PROJECT_BYTES else alone)[path] = source
+    result = _Project(together).run()
+    for path, source in alone.items():
+        single = _Project({path: source}).run()
+        result.files.update(single.files)
+        result.failed.update(single.failed)
+        result.partial.add(path)
+    result.partial -= set(result.failed)
+    return result
+
+
+def analyze_repository(root: Path, inventory: dict[str, Any]) -> ProjectAnalysis:
+    sources = {}
+    for entry in inventory.get("files", []):
+        if entry.get("is_text_candidate") and entry.get("suffix") == ".py":
+            try:
+                sources[entry["path"]] = (root / entry["path"]).read_text(encoding="utf-8-sig", errors="ignore")
+            except OSError:
+                continue
+    return analyze_project(sources)
+
+
 def analyze_python(source: str) -> Analysis:
-    """Analyze one Python file. Raises SyntaxError if this Python version cannot parse it,
+    """Analyze one Python file on its own. Raises SyntaxError if this Python version cannot parse it,
     or AnalysisLimit if it is too complex."""
-    try:
-        return _Analyzer(ast.parse(source)).run()
-    except RecursionError as exc:
-        raise AnalysisLimit("the file contains too deeply nested expressions") from exc
+    result = _Project({"file.py": source}).run()
+    if result.failed:
+        raise result.failed["file.py"]
+    return result.files["file.py"]

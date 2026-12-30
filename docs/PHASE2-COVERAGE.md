@@ -21,7 +21,7 @@ The report matrix describes implemented checks, conditional checks and known gap
 | IaC/CI misconfiguration | Partial: Trivy misconfiguration scanning; provider-specific policies may be missing |
 | Unsafe model artifacts | Conditional: ModelScan for supported formats plus bounded hashing/metadata; no model is loaded or executed |
 | Dataset privacy/integrity | Conditional and heuristic; only supported formats and bounded samples are inspected |
-| LLM prompt injection/jailbreak | Data-flow analysis by default (Python within one file, JavaScript/TypeScript through Semgrep). Live tests against the application's model or endpoint are opt-in |
+| LLM prompt injection/jailbreak | Data-flow analysis by default (Python across files, JavaScript/TypeScript through Semgrep, usually within one function). Live tests against the application's model or endpoint are opt-in |
 | RAG/agents/tools/MCP | Partial static heuristics; runtime authorization, tenant isolation and retrieval ACLs are not proven |
 | AI data leakage/misuse | Partial: dataset pattern checks and opt-in canary tests; not a universal misuse classifier |
 | API/web DAST | Opt-in passive ZAP baseline, merged into the report |

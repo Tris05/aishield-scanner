@@ -3,7 +3,7 @@
 stages: [build, test, deploy]
 
 include:
-  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.1.0
+  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.2.0
     inputs:
       # Also attack the application's model with prompt-injection tests (uses your provider's API key).
       enable-redteam: true

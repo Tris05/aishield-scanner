@@ -34,6 +34,14 @@ CASES = {
             "server.js: Model output reaches an operating-system command",
         },
     },
+    "vulnerable-llm-project": {  # every flow crosses at least one file
+        "path": ROOT / "examples" / "vulnerable-llm-project",
+        "category": "llm-application-security",
+        "expected": {
+            "bank/services/assistant.py: User input is placed in the model's system instructions",
+            "bank/reports.py: Model output is executed as SQL",
+        },
+    },
     "safe-llm-app": {
         "path": ROOT / "examples" / "safe-llm-app",
         "category": "llm-application-security",

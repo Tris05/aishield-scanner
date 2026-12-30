@@ -1,90 +1,114 @@
 # AIShield Scanner
 
-AIShield Scanner is the independent security-scanning repository. It runs as a GitLab CI/CD component, scans the project it is added to (or another GitHub/GitLab repository), generates normalized JSON/SARIF/Markdown results, and uploads the report to the hosted AIShield Dashboard.
+A GitLab CI/CD component that scans AI and LLM projects for security problems. It focuses on prompt injection, and sends the report to the [AIShield Dashboard](https://github.com/Tris05/aishield-dashboard), where fixes can be generated and reviewed.
 
-## Architecture boundary
+## Features
 
-- This repository performs scanning only. It does not host the dashboard, call Gemini for remediation, or push code changes.
-- The hosted dashboard is in the separate `aishield-dashboard` repository.
-- GitLab Runner executes the scan using the existing component/engine approach. No new hosted scanning worker is required.
-- Without any input the component scans the exact commit that triggered the pipeline.
+| Area | What is checked |
+|---|---|
+| **Prompt injection in code** | Follows user input, web pages, files and retrieved documents into system prompts. Follows model output into shell commands, SQL, HTML, file paths, URLs and `eval`. Python is traced across files; JavaScript/TypeScript usually within one function. |
+| **Prompt injection, live** (opt-in) | Attacks your app's model, or a running app, with 16 cases: private-data leaks, system-prompt extraction, cancelled rules, instructions hidden in documents, unwanted tool calls, unsafe HTML. |
+| **LLM design** | Secrets in system prompts, retrieval without an access filter, model-selected functions, endless agent loops, risky MCP tools |
+| **Code** | Semgrep, Bandit and AIShield's own rules |
+| **Dependencies and licences** | OSV-Scanner, Trivy, SBOM |
+| **Secrets** | Gitleaks, detect-secrets, Trivy |
+| **Infrastructure files** | Dockerfile, Terraform, Kubernetes and similar, through Trivy |
+| **Models and datasets** | Unsafe model files (ModelScan); personal data and leakage in CSV, TSV and JSONL |
+| **Running web app** (opt-in) | Passive OWASP ZAP scan |
 
-## Use the GitLab component
+Every finding has a severity, file and line where they apply, and a recommendation. Duplicates from different tools are merged. Reports are written as JSON, SARIF and Markdown.
 
-Add this to the `.gitlab-ci.yml` of the project you want to scan (replace the namespace, project and version with your published component reference):
+## Setup
+
+You need a GitLab.com account and a running [AIShield Dashboard](https://github.com/Tris05/aishield-dashboard) backend that GitLab's runners can reach over HTTPS (`localhost` does not work). To try the scanner without a dashboard, skip step 3 and set `upload-required: false` in step 4.
+
+### 1. Publish the scanner (once)
+
+1. In GitLab, create a project from this repository: **New project → Import project → Repository by URL**. Name it `aishield-scanner`.
+2. Create a version tag such as `0.2.0` (without a `v`) in that GitLab project: **Code → Tags → New tag**.
+3. Wait for the tag's pipeline. It runs the tests, builds the engine image, scans it and creates a release. The image must then be listed under **Deploy → Container registry** as `engine:0.2.0`.
+
+Optional: to list the component in the CI/CD Catalog, turn on **Settings → General → Visibility, project features, permissions → CI/CD Catalog project** before you create the tag. The project then also needs a description.
+
+### 2. Allow other projects to use it
+
+- **Public scanner project:** nothing to do.
+- **Private scanner project:** in the scanner project, open **Settings → CI/CD → Job token permissions** and add the project you want to scan to the allowlist. Whoever runs that project's pipeline needs at least the Reporter role in the scanner project.
+
+### 3. Add the variables to the project you want to scan
+
+**Settings → CI/CD → Variables**, all of them **masked**:
+
+| Variable | Needed for | Value |
+|---|---|---|
+| `AISECURITY_DASHBOARD_URL` | Report upload | Address of the dashboard **backend**, e.g. `https://api.example.com` |
+| `AISECURITY_UPLOAD_TOKEN` | Report upload | Same value as `AISHIELD_INGEST_TOKEN` in the backend |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` | Live model tests | Key of the provider your app uses |
+| `AISECURITY_REPOSITORY_TOKEN` | Scanning another, private repository | Read-only token |
+
+A variable marked **protected** is only available on protected branches and tags. Leave that off if feature branches should be scanned.
+
+### 4. Add the component to that project's `.gitlab-ci.yml`
 
 ```yaml
 include:
-  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.1.0
+  - component: $CI_SERVER_FQDN/<your-group>/aishield-scanner/ai-security@0.2.0
     inputs:
-      # Optional: also attack the application's model with prompt-injection tests.
-      enable-redteam: true
+      engine-image: registry.gitlab.com/<your-group>/aishield-scanner/engine
+      enable-redteam: true   # live model tests; your provider may charge for them
 ```
 
-What gets scanned:
+- Use a version tag after `@`. It also selects the engine image, so a branch name does not work.
+- The job runs in the `test` stage. If your file has its own `stages:` list without `test`, add `stage: <one of your stages>` under `inputs`.
 
-| Inputs | Scanned code |
+### 5. Run it
+
+Push a commit. The job is called `ai-security:scan`. Its log prints the dashboard link, and the full reports are in the job's artifacts under `aishield-reports/`.
+
+## Common options
+
+All inputs are described in [templates/ai-security.yml](templates/ai-security.yml).
+
+| Input | Default | Effect |
+|---|---|---|
+| `fail-on` | `none` | Fail the job from this severity: `critical`, `high`, `medium`, `low` or `info` |
+| `upload-required` | `true` | Fail the job if the report cannot be uploaded |
+| `branch` | pushed commit | Scan another branch of this project |
+| `repository-url` | this project | Scan another repository on github.com or gitlab.com |
+| `enable-redteam` | `false` | Live prompt-injection tests |
+| `llm-model`, `llm-provider` | found in the code | Choose the model to test |
+| `llm-target-url`, `llm-allowed-hosts` | empty | Test a running app instead of the model |
+| `llm-max-requests` | `60` | Upper limit on live test requests (at most 200) |
+| `enable-dast`, `dast-target-url`, `dast-allowed-hosts` | off | ZAP scan of a running test deployment |
+
+A scanned project can set scan preferences, such as `AISECURITY_FAIL_ON=high`, in a `.config` file. It cannot enable live tests or choose hosts there. CI/CD variables win over inputs, and inputs win over `.config`.
+
+**More:** [live tests and your own test cases](docs/LLM-RED-TEAMING.md) · [ZAP scan](docs/DAST-REDTEAM-SETUP.md) · [coverage and limits](docs/PHASE2-COVERAGE.md)
+
+## Troubleshooting
+
+| Problem | Likely cause |
 |---|---|
-| none | This project, at the commit that triggered the pipeline. Private projects work without a token. |
-| `branch` | That branch of this project. Private projects use the job's own `CI_JOB_TOKEN`. |
-| `repository-url` (and optionally `branch`) | Another repository on `github.com` or `gitlab.com`. For a private one, add `AISECURITY_REPOSITORY_TOKEN`. |
+| Component not found | Wrong path or tag, or no access to a private scanner project (step 2) |
+| Image cannot be pulled | The tag's pipeline did not build the image, `engine-image` is wrong, or the project is not on the allowlist (step 2) |
+| Upload is not configured or fails | Variables missing or protected (step 3), or the backend is not reachable from GitLab |
+| Live tests "not fully configured" | API key missing, or the model was not recognized: set `llm-provider` and `llm-model` |
+| Scan execution "INCOMPLETE" | A scanner failed or was skipped. The coverage findings in the report say which one |
 
-URLs with embedded credentials, other hosts, custom ports and plain HTTP are rejected.
-
-## Prompt-injection testing
-
-1. **In the code (always on).** AIShield follows user input, fetched content and model output through Python and JavaScript/TypeScript. It reports untrusted text that reaches the system prompt, and model output that reaches a shell, SQL, HTML, files, URLs or `eval`.
-2. **Against the model (`enable-redteam: true`).** AIShield finds the system prompt and model name in the code, adds a made-up customer record, and tries to make the model reveal it, break its rules, obey a hidden instruction in a document, or call a tool it should not. No deployment is needed, only the API key of the model provider.
-3. **Against the running application.** Set `llm-target-url` and `llm-allowed-hosts` to send the tests to a test deployment instead.
-
-See [docs/LLM-RED-TEAMING.md](docs/LLM-RED-TEAMING.md) for setup, cost limits and your own test cases.
-
-## Required GitLab CI/CD variables
-
-Configure these in the GitLab project/group that runs the component. Mark the upload token **masked** and **protected** where compatible with your pipeline refs.
-
-| Variable | Required | Description |
-|---|---:|---|
-| `AISECURITY_DASHBOARD_URL` | Yes | Deployed dashboard backend origin, e.g. `https://api.example.com` (no trailing slash required). |
-| `AISECURITY_UPLOAD_TOKEN` | Yes | Shared ingestion secret configured as `AISHIELD_INGEST_TOKEN` on the backend. |
-
-Optional credentials, also as masked variables:
-
-| Variable | Used for |
-|---|---|
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` | Live tests against the application's model |
-| `AISECURITY_REPOSITORY_TOKEN` | Read-only token for another private repository |
-| `AISECURITY_TARGET_BEARER_TOKEN`, `AISECURITY_CANARY` | Live tests against a running application |
-
-Credentials are deliberately not component inputs: input values are visible in the pipeline configuration.
-
-By default (`upload-required: true`) a failed report upload fails the job rather than silently leaving the report out of the dashboard. Severity/coverage policy gates still preserve their scan exit status; upload is attempted even when a scan gate fails.
-
-## Optional inputs and settings
-
-All inputs are described in [templates/ai-security.yml](templates/ai-security.yml). The most common ones:
-
-- `fail-on`: fail the job at `critical`, `high`, `medium`, `low` or `info`. The default is `none`.
-- `upload-required`: set to `false` if the job should pass even when the dashboard is unreachable.
-- `engine-image`: base path of the engine image; the component version is appended. The default points to the original project's registry. Change it before publishing your own component.
-- `enable-dast`, `dast-target-url`, `dast-allowed-hosts`: passive ZAP scan of a running application.
-
-A `.config` file in the scanned repository can set scan preferences: `AISECURITY_FAIL_ON`, `AISECURITY_FAIL_ON_COVERAGE`, `AISECURITY_MAX_PARALLEL_SCANNERS`, `AISECURITY_STAGE_TIMEOUT_SECONDS`, `AISECURITY_CHECK_VERSION_FRESHNESS`, `AISECURITY_ENABLE_NPM_AUDIT`, `AISECURITY_REQUEST_FIELD`, `AISECURITY_MAX_REDTEAM_REQUESTS` and `AISECURITY_REDTEAM_ATTEMPTS`. Everything else in it is ignored, because a scanned repository must not be able to authorize live tests or choose hosts. CI/CD variables take precedence over component inputs, which take precedence over `.config`.
-
-## Scanner outputs
-
-`aishield-reports/` contains `report.json`, `report.sarif`, `report.md`, pipeline status, coverage matrix, SBOM, scanner stage outputs and an artifact manifest. The dashboard stores the normalized `report.json`; the other CI artifacts are retained for local troubleshooting and native GitLab artifact access.
-
-## Local development and tests
+## Development
 
 ```bash
-python -m compileall -q aishield tests
+pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python -m aishield.benchmark
+AISECURITY_REPO=examples/vulnerable-llm-project python -m aishield.pipeline
+docker build -t aishield-engine:dev .
 ```
 
-For the engine container, build with `docker build -t aishield-engine:dev .`. Docker is used for packaging/reproducibility; GitLab Runner executes the job using the executor configured for your GitLab project.
+Scanners that are not installed locally are reported as coverage gaps.
 
-## Security notes
+## Limits
 
-This component is a static and bounded security assessment, not proof that a repository is secure. Scanned repositories are treated as untrusted data. It does not execute discovered project code as part of the static/model inventory stages. Runtime DAST/LLM tests remain separately opt-in and allowlisted. Never put Git tokens, Gemini keys, or dashboard ingestion secrets in repository files.
+- A clean report does not prove that a project is secure. Tracing can miss data that passes through a database, a queue, callbacks or a framework's own machinery.
+- Scanned code is parsed, never executed. Only one repository is scanned per run.
+- Never put tokens or API keys in repository files or component inputs.

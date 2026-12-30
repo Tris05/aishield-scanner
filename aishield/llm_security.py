@@ -2,7 +2,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from .common import finding, get_inventory, repo_root, write_stage
-from .prompt_flow import analyze_python
+from .prompt_flow import analyze_repository
 
 RULES = [
  ("CWE-94", re.compile(r"(?<![\w.])(?:eval|exec)\s*\([^\n]*(?:response|completion|llm|model_output|generated_text)", re.I), "LLM output may flow into dynamic code execution", "high", "medium", "Constrain the flow: treat model output as untrusted data, use a strict schema, and never execute generated text."),
@@ -15,7 +15,7 @@ TEXT_EXTS={".py",".js",".jsx",".ts",".tsx",".java",".go",".rb",".php",".ipynb","
 
 
 def run() -> None:
-    root=repo_root(); inv=get_inventory(root); findings=[]; total=0; unparsed=0
+    root=repo_root(); inv=get_inventory(root); findings=[]; total=0; flow=analyze_repository(root,inv)
     ai_type=inv.get("ai_type","unknown")
     dynamic_markers=("openai","anthropic","google.genai","generativeai","langchain","llama_index","llama-index","transformers","inference")
     for ent in inv.get("files",[]):
@@ -26,11 +26,11 @@ def run() -> None:
         joined="\n".join(lines).lower(); has_llm=any(x in joined for x in dynamic_markers)
         is_python = ent.get("suffix") == ".py"
         if is_python:
-            try: issues=analyze_python("\n".join(lines)).issues
-            except (SyntaxError, ValueError, RecursionError): issues=[]; unparsed+=1
-            for x in issues:
+            for x in flow.files[ent["path"]].issues if ent["path"] in flow.files else []:
                 total+=1
-                findings.append(finding(scanner="prompt-flow",category="llm-application-security",rule_id=x.rule_id,title=x.title,description=x.description,severity=x.severity,confidence=x.confidence,path=ent["path"],line=x.line,end_line=x.end_line,cwe=x.cwe,fix_spec=x.fix_spec,evidence="Data flow found in the source; code is not copied into reports.",recommendation=x.recommendation,references=["https://genai.owasp.org/llm-top-10/"]))
+                evidence="Data flow found in the source; code is not copied into reports."
+                if x.trace: evidence+=f" The data arrives from other files: {' -> '.join(x.trace)} -> {ent['path']}:{x.line}."
+                findings.append(finding(scanner="prompt-flow",category="llm-application-security",rule_id=x.rule_id,title=x.title,description=x.description,severity=x.severity,confidence=x.confidence,path=ent["path"],line=x.line,end_line=x.end_line,cwe=x.cwe,fix_spec=x.fix_spec,evidence=evidence,recommendation=x.recommendation,references=["https://genai.owasp.org/llm-top-10/"]))
         for i,line in enumerate(lines,1):
             if len(line)>4000: continue
             for cwe,rx,title,sev,conf,rec in RULES:
@@ -44,9 +44,11 @@ def run() -> None:
     if ai_type=="llm_application":
         # Architecture detection is a coverage aid, not a vulnerability finding.
         findings.append(finding(scanner="llm-security-static",category="llm-runtime-coverage",title="LLM application detected; runtime security tests are separate",description="AIShield found LLM/framework indicators. Static analysis does not establish resistance to prompt injection, data leakage, unsafe tool calls or RAG authorization bypass.",severity="info",confidence="high",evidence=str(inv.get("detected_markers",{})),recommendation="Set enable-redteam: true and add the API key of the application's model provider to run the live prompt-injection tests."))
-    if unparsed:
-        findings.append(finding(scanner="prompt-flow",category="coverage",title="Some Python files could not be analyzed for prompt injection",description="These files are not valid for the Python version of the scanner, or are too complex to analyze.",severity="low",confidence="high",evidence=f"files={unparsed}",recommendation="Check the files for syntax errors."))
-    write_stage("llm-security",findings,{"python_files_unparsed":unparsed,"ai_type":ai_type,"heuristic_matches":total,"runtime_tests_run":False})
+    if flow.failed:
+        findings.append(finding(scanner="prompt-flow",category="coverage",title="Some Python files could not be analyzed for prompt injection",description="These files are not valid for the Python version of the scanner, or are too complex to analyze.",severity="low",confidence="high",evidence=f"files={len(flow.failed)}: {', '.join(sorted(flow.failed)[:10])}",recommendation="Check the files for syntax errors."))
+    if flow.partial:
+        findings.append(finding(scanner="prompt-flow",category="coverage",title="Some Python files were only partly checked across files",description="The project exceeds the size or work limit of the cross-file analysis. These files were checked, but data arriving from other files may have been missed.",severity="low",confidence="high",evidence=f"files={len(flow.partial)}: {', '.join(sorted(flow.partial)[:10])}",recommendation="Scan the parts of a very large repository separately."))
+    write_stage("llm-security",findings,{"python_files_analyzed":len(flow.files),"python_files_unparsed":len(flow.failed),"python_files_partial":len(flow.partial),"ai_type":ai_type,"heuristic_matches":total,"runtime_tests_run":False})
     print(f"LLM security static stage: {len(findings)} findings; type={ai_type}")
 
 if __name__ == "__main__": run()

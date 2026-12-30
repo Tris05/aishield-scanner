@@ -141,6 +141,11 @@ class TemplateTests(unittest.TestCase):
                 names = set(re.findall(r"^ *([a-z][a-z0-9-]+):", block[1], re.M))
                 self.assertLessEqual(names, self.declared(), path.name)
 
+    def test_image_version_does_not_depend_on_the_catalog(self):
+        # GitLab leaves component.version empty for components that are not released in its catalog.
+        self.assertIn("component: [version, reference]", self.TEMPLATE)
+        self.assertIn("$[[ component.version | default(component.reference) ]]", self.TEMPLATE)
+
     def test_embedded_python_compiles(self):
         blocks = re.findall(r"<<'PY'\n(.*?)\n      PY\n", self.TEMPLATE, re.S)
         self.assertEqual(len(blocks), 3)

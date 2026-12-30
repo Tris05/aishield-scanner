@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .prompt_flow import analyze_python
+from .prompt_flow import analyze_repository
 
 JS_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
 MAX_PROMPT_CHARS = 8000
@@ -49,6 +49,7 @@ def discover(root: Path, inventory: dict[str, Any]) -> Discovery:
     result = Discovery()
     seen: set[str] = set()
     model_counts: dict[str, int] = {}
+    python = analyze_repository(root, inventory).files
     # Application code first, so tests and docs only matter when nothing else exists.
     entries = sorted((e for e in inventory.get("files", []) if e.get("is_text_candidate")),
                      key=lambda e: (bool(TEST_PATH.search(e["path"])), e["path"]))
@@ -69,10 +70,7 @@ def discover(root: Path, inventory: dict[str, Any]) -> Discovery:
         if is_prompt_file:
             found = [(1, text)]
         elif suffix == ".py":
-            try:
-                found = [(p.line, p.text) for p in analyze_python(text).system_prompts]
-            except (SyntaxError, ValueError, RecursionError):
-                found = []
+            found = [(p.line, p.text) for p in python[path].system_prompts] if path in python else []
         elif suffix in JS_SUFFIXES:
             found = _javascript_prompts(text)
         for line, prompt in found:

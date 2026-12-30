@@ -1,5 +1,5 @@
 spec:
-  component: [version]
+  component: [version, reference]
   inputs:
     stage:
       description: "Existing GitLab pipeline stage in which AIShield runs."
@@ -98,7 +98,8 @@ spec:
 ai-security:scan:
   stage: $[[ inputs.stage ]]
   image:
-    name: "$[[ inputs.engine-image ]]:$[[ component.version ]]"
+    # version is empty unless the component is released in the CI/CD Catalog; reference is the text after @.
+    name: "$[[ inputs.engine-image ]]:$[[ component.version | default(component.reference) ]]"
     entrypoint: [""]
   # If DAST is enabled, wait for its job and merge its normalized/raw reports into
   # the final report bundle. The dependency is optional when DAST is disabled.
