@@ -192,6 +192,23 @@ class OrchestrationAndReportTests(unittest.TestCase):
         self.assertEqual(normalized[0]["source_scanners"], ["osv-scanner", "trivy"])
         self.assertIn("https://example.test/advisory", normalized[0]["references"])
 
+    def test_osv_and_trivy_reports_of_one_vulnerability_become_one_finding_with_its_fixes(self):
+        from aishield.dependencies import normalize_osv
+        osv = normalize_osv({"results": [{"source": {"path": "package-lock.json"}, "packages": [{
+            "package": {"name": "form-data", "version": "2.3.3", "ecosystem": "npm"},
+            "vulnerabilities": [{"id": "GHSA-fjxv-7rqg-78g4", "aliases": ["CVE-2025-7783"], "affected": [
+                {"package": {"name": "form-data"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "2.5.4"}]}, {"type": "GIT", "events": [{"fixed": "abc123"}]}]},
+                {"package": {"name": "form-data"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "4.0.0"}, {"fixed": "4.0.4"}]}]},
+                {"package": {"name": "other"}, "ranges": [{"type": "SEMVER", "events": [{"fixed": "9.9.9"}]}]}]}]}]}]})
+        trivy = finding(scanner="trivy", category="dependency", rule_id="CVE-2025-7783", title="CVE-2025-7783 in form-data", description="x", severity="critical",
+                        path="package-lock.json", package="form-data", installed_version="2.3.3", fixed_version="2.5.4, 3.0.4, 4.0.4", evidence="package=form-data; installed=2.3.3; fixed=2.5.4, 3.0.4, 4.0.4")
+        self.assertEqual(osv[0]["fixed_version"], "2.5.4, 4.0.4")
+        merged = normalize_findings([*osv, trivy])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual((merged[0]["severity"], merged[0]["package"], merged[0]["source_scanners"]), ("critical", "form-data", ["osv-scanner", "trivy"]))
+        without = {**osv[0], "fixed_version": ""}
+        self.assertEqual(normalize_findings([without, trivy])[0]["fixed_version"], "2.5.4, 3.0.4, 4.0.4")
+
     def test_coverage_matrix_marks_dast_disabled_by_default(self):
         with patch.dict(os.environ, {"AISECURITY_ENABLE_DAST": "false"}):
             matrix = _coverage_matrix({"architecture_types": [], "model_artifacts": [], "data_artifacts": []}, [])
@@ -282,6 +299,40 @@ class OrchestrationAndReportTests(unittest.TestCase):
             self.assertEqual(payload["status"], "incomplete")
             self.assertIn("static_analysis", markdown)
             self.assertIn("Scan status", markdown)
+
+
+
+class EmptyProjectTests(unittest.TestCase):
+    """A project without dependency files is a complete scan. A tool that really fails is not."""
+
+    def stage(self, module, name, **patches):
+        with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as out, \
+                patch.dict(os.environ, {"AISECURITY_REPO_PATH": repo, "AISECURITY_REPORT_DIR": out}), \
+                patch.object(module.shutil, "which", lambda tool: tool if tool in {"osv-scanner", "trivy"} else None):
+            Path(repo, "app.py").write_text("print(1)\n", encoding="utf-8")
+            with patch.multiple(module, **patches):
+                module.run()
+            return [x["title"] for x in json.loads(Path(out, name).read_text(encoding="utf-8"))["findings"] if x["category"] == "coverage"]
+
+    def test_osv_scanner(self):
+        from aishield import dependencies
+        nothing = (128, "", "End status: 1 dirs visited\nNo package sources found, --help for usage information.\n")
+        self.assertEqual(self.stage(dependencies, "dependencies.json", run_cmd=lambda *a, **k: nothing), [])
+        self.assertEqual(len(self.stage(dependencies, "dependencies.json", run_cmd=lambda *a, **k: (128, "", "database unavailable"))), 2)
+
+    def test_trivy(self):
+        from types import SimpleNamespace
+        from aishield import infrastructure_scan
+
+        def trivy(text, code=0):
+            def run(cmd, **_):
+                Path(cmd[cmd.index("--output") + 1]).write_text(text, encoding="utf-8")
+                return SimpleNamespace(returncode=code, stdout="", stderr="")
+            return SimpleNamespace(run=run, TimeoutExpired=TimeoutError)
+
+        self.assertEqual(self.stage(infrastructure_scan, "infrastructure.json", subprocess=trivy('{"SchemaVersion": 2, "ArtifactName": "."}')), [])
+        self.assertEqual(self.stage(infrastructure_scan, "infrastructure.json", subprocess=trivy("")), ["Trivy output missing or invalid"])
+        self.assertIn("Trivy output missing or invalid", self.stage(infrastructure_scan, "infrastructure.json", subprocess=trivy('{"SchemaVersion": 2}', 2)))
 
 
 if __name__ == "__main__":

@@ -41,6 +41,19 @@ def normalize_pip_audit(payload: Any, relpath: str) -> list[dict[str, Any]]:
     return out
 
 
+def _osv_fixed_versions(vuln: dict[str, Any], package: str) -> list[str]:
+    """Every release that contains the fix. A package often has one for each supported major version."""
+    fixed: list[str] = []
+    for affected in vuln.get("affected", []) or []:
+        if not isinstance(affected, dict) or str((affected.get("package") or {}).get("name", package)).lower() != package.lower():
+            continue
+        for item in affected.get("ranges", []) or []:
+            if not isinstance(item, dict) or item.get("type") == "GIT":
+                continue
+            fixed += [str(e["fixed"]) for e in item.get("events", []) or [] if isinstance(e, dict) and e.get("fixed")]
+    return list(dict.fromkeys(fixed))[:20]
+
+
 def normalize_osv(payload: Any) -> list[dict[str, Any]]:
     out=[]
     results=payload.get("results",[]) if isinstance(payload,dict) else []
@@ -62,9 +75,10 @@ def normalize_osv(payload: Any) -> list[dict[str, Any]]:
                 if db_severity not in {"critical", "high", "medium", "low"}:
                     # Unknown CVSS is not silently labelled critical/high; Trivy/npm scanners may add a scored duplicate.
                     db_severity = "medium"
-                out.append(finding(scanner="osv-scanner",category="dependency",rule_id=vid,title=f"Known vulnerability in {name}: {cve}",
+                fixed=", ".join(_osv_fixed_versions(vuln,name))
+                out.append(finding(scanner="osv-scanner",category="dependency",rule_id=vid,package=name,installed_version=version,fixed_version=fixed,title=f"Known vulnerability in {name}: {cve}",
                     description=str(vuln.get("summary") or vuln.get("details") or "OSV reports a vulnerability affecting this package version.")[:1000],severity=db_severity,confidence="high",path=source_path,
-                    evidence=f"package={name}; ecosystem={ecosystem}; version={version}; advisory={vid}; aliases={','.join(map(str,aliases))}",
+                    evidence=f"package={name}; ecosystem={ecosystem}; version={version}; advisory={vid}; aliases={','.join(map(str,aliases))}; fixed={fixed or 'not reported'}",
                     recommendation="Upgrade to a non-affected compatible version identified in the advisory; verify transitive constraints and rerun the scan.",references=refs or [f"https://osv.dev/vulnerability/{vid}"]))
     return out
 
@@ -83,12 +97,14 @@ def run() -> None:
         try: payload = json.loads(stdout or "{}")
         except json.JSONDecodeError: payload = {}
         parsed_osv = isinstance(payload,dict) and isinstance(payload.get("results"),list)
+        # Exit code 128 with this message means that there is nothing to check, which is a complete result.
+        no_packages = rc == 128 and "No package sources found" in (stderr or "") + (stdout or "")
         osv_findings = normalize_osv(payload) if parsed_osv else []
         findings.extend(osv_findings)
-        tool_status["osv-scanner"] = {"exit_code": rc, "parsed_results": parsed_osv, "findings":len(osv_findings)}
-        if not parsed_osv:
+        tool_status["osv-scanner"] = {"exit_code": rc, "parsed_results": parsed_osv, "findings":len(osv_findings), "no_packages": no_packages}
+        if not parsed_osv and not no_packages:
             findings.append(finding(scanner="osv-scanner", category="coverage", title="OSV-Scanner output could not be parsed", description="OSV-Scanner did not produce the expected JSON results array; no clean dependency conclusion can be drawn.", severity="low", confidence="high", evidence=(stderr or stdout)[-500:], recommendation="Check the pinned scanner version and output format, then rerun."))
-        if rc not in (0,1):
+        if rc not in (0,1) and not no_packages:
             findings.append(finding(scanner="osv-scanner", category="coverage", title="OSV-Scanner did not complete", description="OSV-Scanner returned an error; dependency coverage is incomplete.", severity="low", confidence="high", evidence=(stderr or stdout)[-800:], recommendation="Resolve scanner/database errors and rerun."))
     else:
         findings.append(finding(scanner="dependencies", category="coverage", title="OSV-Scanner is unavailable", description="Static dependency scanning was not completed by OSV-Scanner.", severity="low", confidence="high", evidence="osv-scanner executable not found", recommendation="Use the official AIShield engine image with pinned scanner binaries."))

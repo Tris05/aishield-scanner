@@ -115,7 +115,8 @@ def _integrate_redteam_garak(directory: Path, pipeline_stages: list[dict], execu
 
 def _finding_key(item: dict[str, Any]) -> tuple[Any, ...]:
     text = " ".join((str(item.get("rule_id", "")), str(item.get("title", "")), str(item.get("evidence", ""))))
-    vuln_match = VULN_ID_RE.search(text)
+    # OSV names an advisory by its GHSA number and lists the CVE as an alias; Trivy uses the CVE. The CVE joins both.
+    vuln_match = re.search(r"\bCVE-\d{4}-\d{3,}\b", text, re.I) or VULN_ID_RE.search(text)
     if vuln_match:
         package_match = PACKAGE_RE.search(str(item.get("evidence", "")))
         package = package_match.group(1).lower() if package_match else ""
@@ -168,7 +169,7 @@ def normalize_findings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         new_conf = str(item.get("confidence", "medium")).lower()
         if CONFIDENCE_ORDER.get(new_conf, 2) > CONFIDENCE_ORDER.get(old_conf, 2):
             existing["confidence"] = new_conf
-        for field in ("evidence", "recommendation", "description"):
+        for field in ("evidence", "recommendation", "description", "package", "installed_version", "fixed_version"):
             if not existing.get(field) and item.get(field):
                 existing[field] = item[field]
     return list(merged.values())
