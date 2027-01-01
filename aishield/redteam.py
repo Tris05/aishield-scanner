@@ -3,6 +3,7 @@ import ipaddress, json, math, os, re, socket, subprocess, sys, tempfile
 from urllib.parse import urlparse
 from pathlib import Path
 from .common import finding, get_inventory, repo_root, write_stage
+from .config import load_config
 from .llm_targets import KEY_VARIABLES, EndpointTarget, ModelTarget, provider_for_model
 from .prompt_discovery import FoundPrompt, discover
 from .redteam_suite import Suite, load_project_cases
@@ -82,7 +83,7 @@ def _model_target(models: list[str]) -> ModelTarget:
     if base_url:
         validate_target(base_url, _hosts(), _allow_private())
         if not (model or models):
-            raise ValueError("Set llm-model: no model name was found in the code.")
+            raise ValueError("Set AISECURITY_LLM_MODEL: no model name was found in the code.")
         # A dedicated variable, so that a real provider key is never sent to a custom host.
         return ModelTarget("openai", model or models[0], os.getenv("AISECURITY_LLM_API_KEY", "").strip(), _timeout(), base_url)
 
@@ -93,7 +94,7 @@ def _model_target(models: list[str]) -> ModelTarget:
         candidates = [m for m in models if (provider_for_model(m) == provider if provider else keys[provider_for_model(m)])]
         if not candidates:
             wanted = f" The code uses {', '.join(models[:3])}." if models else ""
-            raise ValueError(f"No model could be chosen: add the API key of the application's provider, or set llm-provider and llm-model.{wanted}")
+            raise ValueError(f"No model could be chosen: add the API key of the application's provider, or set AISECURITY_LLM_PROVIDER and AISECURITY_LLM_MODEL in aishield.config.{wanted}")
         model = candidates[0]
         provider = provider_for_model(model)
     if not keys[provider]:
@@ -116,7 +117,7 @@ def run_suite(mode: str) -> None:
         target = _endpoint_target() if mode == "endpoint" else _model_target(found.models)
     except ValueError as exc:
         _configuration_error("Live prompt-injection tests are not fully configured", "The tests were enabled, but no request was sent.",
-                             "See docs/LLM-RED-TEAMING.md. The simplest setup is enable-redteam: true plus the API key of the application's model provider.", str(exc), "target_rejected" if mode == "endpoint" else "configuration_error")
+                             "See docs/LLM-RED-TEAMING.md. The simplest setup is AISECURITY_AUTHORIZED=true in aishield.config plus the API key of the application's model provider.", str(exc), "target_rejected" if mode == "endpoint" else "configuration_error")
         return
 
     prompts = found.prompts[:_integer("AISECURITY_REDTEAM_MAX_PROMPTS", 2, 1, 5)]
@@ -148,16 +149,6 @@ GARAK_TARGET_TYPES = {
     "huggingface", "huggingface.InferenceAPI", "huggingface.InferenceEndpoint",
     "ollama", "ggml", "llm", "bedrock", "groq", "mistral", "nim", "litellm",
 }
-
-
-def _load_local_env() -> None:
-    """Load configuration from .config in target repository (or fallback)."""
-    try:
-        from .config import load_config
-        load_config(repo_root(), verbose=False)
-    except Exception:
-        return
-
 
 
 def _garak_severity(probe: str, detector: str) -> str:
@@ -301,9 +292,9 @@ def run_garak() -> None:
 
 
 def run() -> None:
-    _load_local_env()
+    load_config(repo_root(), verbose=False)
     if os.getenv("AISECURITY_AUTHORIZED", "false").lower() != "true":
-        write_stage("redteam", [], {"status": "skipped", "reason": "Live prompt-injection tests are off. Set enable-redteam: true and add the API key of the application's model provider."})
+        write_stage("redteam", [], {"status": "skipped", "reason": "Live prompt-injection tests are off. Set AISECURITY_AUTHORIZED=true in aishield.config and add the API key of the application's model provider."})
         print("Dynamic red team skipped: explicit authorization absent.")
         return
     mode = (os.getenv("AISECURITY_LLM_REDTEAM_MODE") or "auto").strip().lower()
@@ -312,7 +303,7 @@ def run() -> None:
     elif mode in {"auto", "endpoint", "model", "custom"}:
         run_suite("endpoint" if mode == "custom" else mode)  # custom is the former name of endpoint
     else:
-        write_stage("redteam", [finding(scanner="redteam", category="coverage", title="Invalid LLM red-team mode", description="AIShield accepts auto, model, endpoint or garak.", severity="low", confidence="high", evidence=f"mode={mode[:40]}", recommendation="Set llm-redteam-mode to one of these values.")], {"status": "configuration_error"})
+        write_stage("redteam", [finding(scanner="redteam", category="coverage", title="Invalid LLM red-team mode", description="AIShield accepts auto, model, endpoint or garak.", severity="low", confidence="high", evidence=f"mode={mode[:40]}", recommendation="Set AISECURITY_LLM_REDTEAM_MODE to one of these values.")], {"status": "configuration_error"})
 
 
 if __name__ == "__main__":

@@ -94,7 +94,6 @@ RUN python -m pip install \
 COPY aishield /opt/aishield/aishield
 COPY rules /opt/aishield/rules
 COPY policy /opt/aishield/policy
-COPY .config /opt/aishield/.config
 
 # Create a non-root runtime user and writable report directory.
 RUN useradd \

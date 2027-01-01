@@ -4,97 +4,30 @@ spec:
     stage:
       description: "Existing GitLab pipeline stage in which AIShield runs."
       default: test
-    repository-url:
-      description: "HTTPS github.com or gitlab.com repository to scan. Blank scans this project's own checkout, i.e. the exact commit that triggered the pipeline."
-      default: ""
-    branch:
-      description: "Branch to scan. Blank uses the pushed commit, or the default branch when repository-url is set."
-      default: ""
     engine-image:
       description: "Scanner engine image without a tag. The component version is appended."
       default: "registry.gitlab.com/trisai-secure/eagleshield/engine"
-    fail-on:
-      description: "Fail the job for findings at or above this severity. Blank uses .config, then none."
-      default: ""
-      options: ["", "critical", "high", "medium", "low", "info", "none"]
-    upload-required:
-      description: "Fail the job when the report cannot be uploaded to the dashboard."
-      type: boolean
-      default: true
-    enable-redteam:
-      description: "Authorize live prompt-injection tests. Only enable for a model or application you may test; provider usage may be billed."
-      type: boolean
-      default: false
-    llm-redteam-mode:
-      description: "auto: test llm-target-url if set, otherwise test the application's model with the system prompt found in the code. garak: run NVIDIA Garak."
-      default: auto
-      options: ["auto", "endpoint", "model", "garak", "custom"]
-    llm-provider:
-      description: "Model mode: openai, anthropic or gemini. Blank picks the one whose API key variable is set."
-      default: ""
-      options: ["", "openai", "anthropic", "gemini"]
-    llm-model:
-      description: "Model mode: model ID. Blank uses the model name found in the code."
-      default: ""
-    llm-base-url:
-      description: "Model mode: base URL of an OpenAI-compatible API, e.g. https://llm.example.com/v1. Its host must be in llm-allowed-hosts."
-      default: ""
-    llm-target-url:
-      description: "Endpoint mode: HTTPS chat endpoint of a running test deployment."
-      default: ""
-    llm-allowed-hosts:
-      description: "Exact hostnames, comma separated, that the live tests may contact for llm-target-url or llm-base-url."
-      default: ""
-    llm-request-field:
-      description: "Endpoint mode: JSON field that carries the user message. Blank uses input."
-      default: ""
-    llm-allow-private-target:
-      description: "Allow a non-public address. Only for an isolated staging environment."
-      type: boolean
-      default: false
-    llm-max-requests:
-      description: "Upper limit on live test requests (1-200). Blank uses .config, then 60."
-      default: ""
-    llm-garak-target-type:
-      description: "Garak generator type."
-      default: ""
-    llm-garak-target-name:
-      description: "Garak model ID."
-      default: ""
-    llm-garak-probes:
-      description: "Comma-separated Garak probes.* modules."
-      default: ""
-    llm-garak-generations:
-      description: "Garak generations per probe (1-3)."
-      default: ""
-    llm-garak-base-url:
-      description: "Base URL for openai.OpenAICompatible."
-      default: ""
-    llm-garak-allowed-hosts:
-      description: "Exact hostnames allowed for llm-garak-base-url."
-      default: ""
+    dashboard-url:
+      description: "HTTPS address of the dashboard backend that receives the report. Change it only for your own dashboard."
+      default: "https://aishield-backend-ckw0.onrender.com"
+      regex: ^https://[A-Za-z0-9._~:/-]+$
     enable-dast:
-      description: "Run a passive OWASP ZAP baseline scan against dast-target-url."
-      type: boolean
-      default: false
-    dast-target-url:
-      description: "HTTPS URL of a running test deployment you may scan."
-      default: ""
-    dast-allowed-hosts:
-      description: "Exact hostnames ZAP may target."
-      default: ""
-    dast-allow-private-target:
-      description: "Allow a non-public address. Only for an isolated staging environment."
+      description: "Run a passive OWASP ZAP baseline scan of the address in the project's config file."
       type: boolean
       default: false
 ---
-# Credentials are never inputs. Set them as masked CI/CD variables:
-#   AISECURITY_DASHBOARD_URL, AISECURITY_UPLOAD_TOKEN      report upload
-#   AISECURITY_REPOSITORY_TOKEN                            another private repository (read-only)
-#   OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY    live model tests
-#   AISECURITY_LLM_API_KEY                                 key for the llm-base-url server
-#   AISECURITY_TARGET_BEARER_TOKEN, AISECURITY_CANARY      live endpoint tests
-# A CI/CD variable with the same name takes precedence over the value set here.
+# The report upload needs no credential: GitLab signs AISHIELD_ID_TOKEN for each job, and the dashboard
+# checks that signature and which project it belongs to.
+#
+# Every setting has exactly one place:
+#   inputs above                 what GitLab needs before a job starts
+#   aishield.config (or .config) everything else, in the main folder of the project; see examples/aishield.config
+#   masked CI/CD variables       keys and tokens only:
+#     AISECURITY_UPLOAD_TOKEN                                only for a dashboard that does not accept GitLab's token
+#     AISECURITY_REPOSITORY_TOKEN                            another private repository (read-only)
+#     OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY    live model tests
+#     AISECURITY_LLM_API_KEY                                 key for the AISECURITY_LLM_BASE_URL server
+#     AISECURITY_TARGET_BEARER_TOKEN, AISECURITY_CANARY      live endpoint tests
 ai-security:scan:
   stage: $[[ inputs.stage ]]
   image:
@@ -107,31 +40,17 @@ ai-security:scan:
     - job: ai-security:dast
       artifacts: true
       optional: true
-  variables:
-    AISECURITY_REPOSITORY_URL: "$[[ inputs.repository-url ]]"
-    AISECURITY_BRANCH: "$[[ inputs.branch ]]"
-    AISECURITY_REPORT_DIR: "aishield-reports"
-    AISECURITY_UPLOAD_REQUIRED: "$[[ inputs.upload-required ]]"
-    AISECURITY_FAIL_ON: "$[[ inputs.fail-on ]]"
-    AISECURITY_AUTHORIZED: "$[[ inputs.enable-redteam ]]"
-    AISECURITY_LLM_REDTEAM_MODE: "$[[ inputs.llm-redteam-mode ]]"
-    AISECURITY_LLM_PROVIDER: "$[[ inputs.llm-provider ]]"
-    AISECURITY_LLM_MODEL: "$[[ inputs.llm-model ]]"
-    AISECURITY_LLM_BASE_URL: "$[[ inputs.llm-base-url ]]"
-    AISECURITY_TARGET_URL: "$[[ inputs.llm-target-url ]]"
-    AISECURITY_ALLOWED_HOSTS: "$[[ inputs.llm-allowed-hosts ]]"
-    AISECURITY_REQUEST_FIELD: "$[[ inputs.llm-request-field ]]"
-    AISECURITY_ALLOW_PRIVATE_TARGET: "$[[ inputs.llm-allow-private-target ]]"
-    AISECURITY_MAX_REDTEAM_REQUESTS: "$[[ inputs.llm-max-requests ]]"
-    AISECURITY_GARAK_TARGET_TYPE: "$[[ inputs.llm-garak-target-type ]]"
-    AISECURITY_GARAK_TARGET_NAME: "$[[ inputs.llm-garak-target-name ]]"
-    AISECURITY_GARAK_PROBES: "$[[ inputs.llm-garak-probes ]]"
-    AISECURITY_GARAK_GENERATIONS: "$[[ inputs.llm-garak-generations ]]"
-    AISECURITY_GARAK_BASE_URL: "$[[ inputs.llm-garak-base-url ]]"
-    AISECURITY_GARAK_ALLOWED_HOSTS: "$[[ inputs.llm-garak-allowed-hosts ]]"
-    AISECURITY_ENABLE_DAST: "$[[ inputs.enable-dast ]]"
+  id_tokens:
+    AISHIELD_ID_TOKEN:
+      aud: "$[[ inputs.dashboard-url ]]"
   script:
     - |
+      # Set here and not under "variables:", where a CI/CD variable with the same name would win.
+      export AISHIELD_COMPONENT="true"
+      export AISECURITY_DASHBOARD_URL="$[[ inputs.dashboard-url ]]"
+      export AISECURITY_ENABLE_DAST="$[[ inputs.enable-dast ]]"
+      export AISECURITY_REPORT_DIR="aishield-reports"
+      unset AISECURITY_REPO AISECURITY_CLONE_PARENT AISECURITY_RULES_FILE
       AISECURITY_REPO_PATH="$(python -m aishield.intake)" || exit $?
       cleanup_target() {
         case "${AISECURITY_REPO_PATH:-}" in
@@ -178,17 +97,32 @@ ai-security:dast:
     name: ghcr.io/zaproxy/zaproxy:stable
     entrypoint: [""]
   rules:
-    - if: '"$[[ inputs.enable-dast ]]" == "true" || $AISECURITY_ENABLE_DAST == "true"'
+    - if: '"$[[ inputs.enable-dast ]]" == "true"'
     - when: never
-  variables:
-    AISECURITY_DAST_TARGET_URL: "$[[ inputs.dast-target-url ]]"
-    AISECURITY_DAST_ALLOWED_HOSTS: "$[[ inputs.dast-allowed-hosts ]]"
-    AISECURITY_DAST_ALLOW_PRIVATE_TARGET: "$[[ inputs.dast-allow-private-target ]]"
-    AISECURITY_FAIL_ON: "$[[ inputs.fail-on ]]"
-
   script:
     - |
       mkdir -p aishield-reports
+      # Same rules as aishield/config.py, which this image does not contain.
+      python3 - > /tmp/aishield.env <<'PY'
+      import os, shlex
+      from pathlib import Path
+      source, path = os.getenv("CI_CONFIG_REF_URI", ""), os.getenv("CI_CONFIG_PATH", "")
+      own = source.startswith(f"{os.getenv('CI_SERVER_FQDN', '')}/{os.getenv('CI_PROJECT_PATH', '')}//") if source else "@" not in path and "://" not in path
+      names = ["AISECURITY_FAIL_ON"]
+      if own:
+          names += ["AISECURITY_DAST_TARGET_URL", "AISECURITY_DAST_ALLOWED_HOSTS", "AISECURITY_DAST_ALLOW_PRIVATE_TARGET"]
+      values = {}
+      file = next((p for p in (Path("aishield.config"), Path(".config")) if p.is_file() and not p.is_symlink()), None)
+      if file:
+          for line in file.read_text(encoding="utf-8-sig", errors="replace")[:262144].splitlines():
+              key, found, value = line.split(" #", 1)[0].strip().partition("=")
+              if found and key.strip() in names:
+                  values[key.strip()] = value.strip().strip("'\"")
+      # A CI/CD variable with one of these names does not count.
+      for key in ("AISECURITY_FAIL_ON", "AISECURITY_DAST_TARGET_URL", "AISECURITY_DAST_ALLOWED_HOSTS", "AISECURITY_DAST_ALLOW_PRIVATE_TARGET"):
+          print(f"export {key}={shlex.quote(values[key])}" if values.get(key) else f"unset {key}")
+      PY
+      . /tmp/aishield.env
       # Fail closed before starting ZAP if the URL/host allowlist is missing or unsafe.
       if ! python3 - <<'PY'
       import ipaddress, os, socket, sys

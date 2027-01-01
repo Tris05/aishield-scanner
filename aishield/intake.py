@@ -17,8 +17,9 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .config import load_config
+
 DEFAULT_ALLOWED_HOSTS = {"github.com", "gitlab.com"}
-CLONE_TIMEOUT = max(10, min(int(os.getenv("AISECURITY_CLONE_TIMEOUT_SECONDS", "300")), 900))
 
 
 def validate_repository_url(raw_url: str, allowed_hosts: set[str], allow_private: bool) -> tuple[str, list[str]]:
@@ -102,11 +103,12 @@ def resolve_target() -> Path:
             raise ValueError("Requested branch name is invalid.")
         command.extend(["--branch", branch])
     command.extend([clone_url, str(destination)])
+    clone_timeout = max(10, min(int(os.getenv("AISECURITY_CLONE_TIMEOUT_SECONDS") or 300), 900))
     try:
-        completed = subprocess.run(command, cwd=parent, env=env, text=True, capture_output=True, timeout=CLONE_TIMEOUT, check=False)
+        completed = subprocess.run(command, cwd=parent, env=env, text=True, capture_output=True, timeout=clone_timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         shutil.rmtree(destination, ignore_errors=True)
-        raise RuntimeError(f"Repository clone timed out after {CLONE_TIMEOUT} seconds.") from exc
+        raise RuntimeError(f"Repository clone timed out after {clone_timeout} seconds.") from exc
     except OSError as exc:
         shutil.rmtree(destination, ignore_errors=True)
         raise RuntimeError(f"Could not start Git clone ({type(exc).__name__}).") from exc
@@ -123,6 +125,7 @@ def resolve_target() -> Path:
 
 def main() -> int:
     try:
+        load_config(verbose=False)  # The project's file may name another repository or branch.
         target = resolve_target()
     except (RuntimeError, ValueError) as exc:
         print(f"AIShield intake error: {exc}", file=sys.stderr)

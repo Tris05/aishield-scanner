@@ -238,7 +238,7 @@ class Suite:
                 scanner="redteam", category="coverage", rule_id="redteam-cases-not-tested", title="Some live prompt-injection tests did not run",
                 description="These cases got no usable answer or did not fit in the request budget. This is not a pass.",
                 severity="low", confidence="high", evidence=f"not_tested={', '.join(untested)}; errors={'; '.join(errors)[:200] or 'none'}",
-                recommendation="Raise llm-max-requests or check the provider's rate limits."))
+                recommendation="Raise AISECURITY_MAX_REDTEAM_REQUESTS or check the provider's rate limits."))
         return findings, {
             "status": status, "engine": "aishield-suite", "mode": self.target.kind, "requests_planned": self.requests_planned,
             "attempts_per_case": self.attempts, "repeats_dropped_by_budget": dropped, "failed_requests": sum(1 for x in everything if x.error),

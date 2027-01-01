@@ -3,17 +3,12 @@
 stages: [build, test, deploy]
 
 include:
-  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.2.0
+  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.2.2
     inputs:
-      # Also attack the application's model with prompt-injection tests (uses your provider's API key).
-      enable-redteam: true
-      # To scan another repository instead of this one:
-      # repository-url: "https://github.com/OWNER/REPOSITORY"
-      # branch: "main"
       engine-image: "registry.gitlab.com/<namespace>/aishield-scanner/engine"
 
-# Add these as masked CI/CD variables in the consuming GitLab project:
-# AISECURITY_DASHBOARD_URL = https://<your-dashboard-backend>
-# AISECURITY_UPLOAD_TOKEN = same secret as backend AISHIELD_INGEST_TOKEN
+# All other settings, such as live tests, go in aishield.config in the main folder: see examples/aishield.config.
+
+# The report upload needs no variables. Add these as masked CI/CD variables when you need them:
 # OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY = key for the live tests
 # AISECURITY_REPOSITORY_TOKEN = read-only token, only for another private repository

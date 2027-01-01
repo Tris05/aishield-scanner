@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -13,6 +14,7 @@ import requests
 
 from . import __version__
 from .common import reports_dir, repo_root
+from .config import load_config
 
 
 def git_value(root: Path, *args: str) -> str:
@@ -38,11 +40,45 @@ def normalize_repo_url(raw: str) -> str:
     return f"https://{parsed.hostname}{path}"
 
 
+RETRY_WAITS = (10, 30)
+
+
+def send(url: str, payload: dict, token: str) -> requests.Response:
+    """POST the report. Hosted backends may be asleep or busy, so wait and try again when nothing was stored."""
+    timeout = float(os.getenv("AISECURITY_UPLOAD_TIMEOUT_SECONDS", "90"))
+    for wait in (*RETRY_WAITS, None):
+        try:
+            response = requests.post(url, json=payload, headers={"Authorization": f"Bearer {token}"}, timeout=(10, timeout), allow_redirects=False)
+        except (requests.ConnectTimeout, requests.exceptions.SSLError):
+            if wait is None:
+                raise
+        else:
+            if response.status_code not in {429, 503} or wait is None:
+                return response
+        print(f"[AIShield] The dashboard is not ready. Trying again in {wait} seconds.", file=sys.stderr, flush=True)
+        time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def _reason(response: requests.Response) -> str:
+    """The backend's own explanation, kept short and printable for the job log."""
+    try:
+        detail = response.json().get("detail", "")
+    except (ValueError, AttributeError):
+        detail = ""
+    return "".join(c for c in str(detail) if c.isprintable())[:300] if isinstance(detail, str) else ""
+
+
 def upload(required: bool = False) -> dict:
+    if os.getenv("AISECURITY_UPLOAD_REPORT", "true").strip().lower() == "false":
+        message = "Report upload is turned off. The report is in the job's artifacts."
+        print(f"[AIShield] {message}", file=sys.stderr)
+        return {"status": "skipped", "message": message}
     base_url = os.getenv("AISECURITY_DASHBOARD_URL", "").strip().rstrip("/")
-    token = os.getenv("AISECURITY_UPLOAD_TOKEN", "").strip()
+    # GitLab signs the ID token for this job only. A shared token is needed for dashboards that do not accept it.
+    token = os.getenv("AISECURITY_UPLOAD_TOKEN", "").strip() or os.getenv("AISHIELD_ID_TOKEN", "").strip()
     if not base_url or not token:
-        message = "AIShield Dashboard upload is not configured (AISECURITY_DASHBOARD_URL / AISECURITY_UPLOAD_TOKEN)."
+        message = "AIShield Dashboard upload is not configured (no dashboard address, or no GitLab ID token or AISECURITY_UPLOAD_TOKEN)."
         if required:
             raise RuntimeError(message)
         print(f"[AIShield] {message}", file=sys.stderr)
@@ -69,17 +105,11 @@ def upload(required: bool = False) -> dict:
         "ci": {"provider": "gitlab", "pipeline_url": os.getenv("CI_PIPELINE_URL"), "job_url": os.getenv("CI_JOB_URL"), "pipeline_id": os.getenv("CI_PIPELINE_ID")},
         "report": report,
     }
-    timeout = float(os.getenv("AISECURITY_UPLOAD_TIMEOUT_SECONDS", "30"))
-    response = requests.post(
-        f"{base_url}/api/v1/scans/upload",
-        json=payload,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        timeout=(5, timeout),
-        allow_redirects=False,
-    )
+    response = send(f"{base_url}/api/v1/scans/upload", payload, token)
     if 300 <= response.status_code < 400:
         raise RuntimeError("Dashboard upload endpoint redirected the request; the uploader does not follow redirects with its bearer token.")
-    response.raise_for_status()
+    if response.status_code >= 400:
+        raise RuntimeError(f"The dashboard answered {response.status_code}. {_reason(response)}".strip())
     result = response.json()
     dashboard_url = result.get("dashboard_url")
 
@@ -100,6 +130,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Upload an AIShield report to the hosted dashboard.")
     parser.add_argument("--required", action="store_true", help="Fail if upload cannot be completed.")
     args = parser.parse_args()
+    load_config(verbose=False)
     required = args.required or os.getenv("AISECURITY_UPLOAD_REQUIRED", "false").lower() == "true"
     try:
         upload(required=required)
