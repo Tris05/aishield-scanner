@@ -176,7 +176,7 @@ class UploadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             (Path(temp) / "report.json").write_text('{"findings": []}', encoding="utf-8")
             env = {"AISECURITY_REPORT_DIR": temp, "AISECURITY_DASHBOARD_URL": "https://dash.example/", "CI_PROJECT_URL": "https://gitlab.com/group/app",
-                   "AISECURITY_UPLOAD_REQUIRED": "true", "AISHIELD_ID_TOKEN": "signed", **environment}
+                   "AISECURITY_UPLOAD_REQUIRED": "true", "AISECURITY_UPLOAD_REPORT": "", "AISECURITY_UPLOAD_TOKEN": "", "AISHIELD_ID_TOKEN": "signed", **environment}
             with patch.dict(os.environ, env), patch.object(sys, "argv", ["uploader"]), patch.object(uploader.requests, "post", post), patch.object(uploader.time, "sleep"), \
                     contextlib.redirect_stderr(io.StringIO()) as log, contextlib.redirect_stdout(log):
                 code = uploader.main()
