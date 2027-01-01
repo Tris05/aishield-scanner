@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from aishield import intake, pipeline, static_analysis, uploader
+from aishield import __version__, intake, pipeline, static_analysis, uploader
 from aishield.common import finding
 from aishield.config import PROJECT_ALLOWED_KEYS, load_config, parse_config_text
 from aishield.report import normalize_findings
@@ -262,6 +262,14 @@ class TemplateTests(unittest.TestCase):
         source = "".join(path.read_text(encoding="utf-8") for path in (ROOT / "aishield").glob("*.py"))
         read = set(re.findall(r"[\"'](AISECURITY_[A-Z_]+)[\"']", source))
         self.assertEqual(read - PROJECT_ALLOWED_KEYS - exported - secrets, {"AISECURITY_CLONE_PARENT", "AISECURITY_RULES_FILE"})
+
+    def test_documented_version_is_the_current_one(self):
+        for name in ("README.md", "examples/consumer-gitlab-ci.yml"):
+            versions = re.findall(r"ai-security@(\d+\.\d+\.\d+)", (ROOT / name).read_text(encoding="utf-8"))
+            self.assertEqual(set(versions), {__version__}, name)
+        tag = os.getenv("CI_COMMIT_TAG", "")
+        if re.fullmatch(r"\d+\.\d+\.\d+", tag):
+            self.assertEqual(tag, __version__, "update aishield/__init__.py and the docs before creating the tag")
 
     def test_image_version_does_not_depend_on_the_catalog(self):
         # GitLab leaves component.version empty for components that are not released in its catalog.
