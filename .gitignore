@@ -7,3 +7,4 @@ __pycache__/
 aishield-reports/
 .coverage
 .pytest_cache/
+rules/packs/

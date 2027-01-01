@@ -53,6 +53,15 @@ RUN set -eux; \
     chmod 0755 /tmp/osv/osv-scanner
 
 # --------------------------------------------------
+# Stage 2c: General Semgrep rules at fixed versions
+# --------------------------------------------------
+FROM python:3.12.15-slim-trixie AS rule-packs
+
+RUN python -m pip install --no-cache-dir --disable-pip-version-check PyYAML==6.0.5
+COPY rules/build_packs.py /build_packs.py
+RUN python /build_packs.py /packs
+
+# --------------------------------------------------
 # Stage 3: Minimal Python runtime
 # --------------------------------------------------
 FROM python:3.12.15-slim-trixie AS runtime
@@ -93,6 +102,7 @@ RUN python -m pip install \
 # Copy the application.
 COPY aishield /opt/aishield/aishield
 COPY rules /opt/aishield/rules
+COPY --from=rule-packs /packs /opt/aishield/rules/packs
 COPY policy /opt/aishield/policy
 
 # Create a non-root runtime user and writable report directory.

@@ -16,7 +16,7 @@ The report matrix describes implemented checks, conditional checks and known gap
 |---|---|
 | Dependency/package CVEs | Partial: OSV-Scanner, pip-audit, Trivy; npm audit is opt-in and manifest support matters |
 | Container/OS CVEs | Partial: Trivy filesystem scanning and the separate engine-image CI scan; scanning arbitrary built application images is not automatic |
-| SAST and Python issues | Partial: Semgrep, Bandit and AIShield heuristics |
+| Source-code flaws (SAST) | Partial: Python, JavaScript, TypeScript and React through AIShield's own rules, Semgrep's packs, njsscan's rules and Bandit. General flaws are usually followed within one function. Other languages have no general code rules |
 | Secrets | Partial: Gitleaks, detect-secrets and Trivy |
 | IaC/CI misconfiguration | Partial: Trivy misconfiguration scanning; provider-specific policies may be missing |
 | Unsafe model artifacts | Conditional: ModelScan for supported formats plus bounded hashing/metadata; no model is loaded or executed |

@@ -258,3 +258,390 @@ rules:
               - pattern: '$DB.query($SINK, ...)'
               - pattern: '$DB.$queryRawUnsafe($SINK, ...)'
           - focus-metavariable: $SINK
+  # General flaws that the packs in rules/packs miss. They follow user input from the request to the dangerous call.
+  - id: aishield.python.path-traversal
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: "User input decides which file is opened"
+    metadata:
+      category: security
+      confidence: MEDIUM
+      cwe: "CWE-22"
+      fix_spec: path-traversal
+      recommendation: "Take only the file name (for example with secure_filename), or resolve the path and check that it stays inside the intended folder."
+    options:
+      taint_assume_safe_indexes: true
+      taint_assume_safe_comparisons: true
+      taint_assume_safe_numbers: true
+      taint_assume_safe_booleans: true
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.args
+              - pattern: $REQ.form
+              - pattern: $REQ.values
+              - pattern: $REQ.json
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.data
+              - pattern: $REQ.files
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.view_args
+              - pattern: $REQ.query_params
+              - pattern: $REQ.path_params
+              - pattern: $REQ.GET
+              - pattern: $REQ.POST
+              - pattern: $REQ.FILES
+              - pattern: $REQ.COOKIES
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(flask\.|self\.)?(request|req)$
+      # Flask, FastAPI and similar frameworks pass user input as parameters of the route function.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$APP.$METHOD(...)
+                  def $ROUTE(..., $INPUT: $TYPE, ...):
+                    ...
+              - pattern-inside: |
+                  @$APP.$METHOD(...)
+                  def $ROUTE(..., $INPUT: $TYPE = $DEFAULT, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(route|get|post|put|patch|delete|api_route|websocket)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(str|Optional\[str\]|str \| None|Annotated\[str\b.*|HttpUrl|AnyUrl|bytes|UploadFile|dict\b.*|list\[str\])$
+          - focus-metavariable: $INPUT
+      - patterns:
+          - pattern-inside: |
+              @$APP.route(...)
+              def $ROUTE(..., $INPUT, ...):
+                ...
+          - focus-metavariable: $INPUT
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: float(...)
+      - pattern: uuid.UUID(...)
+      - pattern: len(...)
+      - pattern: $DB.execute(...)
+      - pattern: $MODEL.objects. ... .$CALL(...)
+      - pattern: werkzeug.utils.secure_filename(...)
+      - pattern: werkzeug.utils.safe_join(...)
+      - pattern: django.utils._os.safe_join(...)
+      - pattern: os.path.basename(...)
+      - pattern: pathlib.Path(...).name
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: open($PATH, ...)
+              - pattern: io.open($PATH, ...)
+              - pattern: codecs.open($PATH, ...)
+              - pattern: flask.send_file($PATH, ...)
+              - pattern: fastapi.responses.FileResponse($PATH, ...)
+              - pattern: fastapi.responses.FileResponse(..., path=$PATH, ...)
+              - pattern: starlette.responses.FileResponse($PATH, ...)
+              - pattern: starlette.responses.FileResponse(..., path=$PATH, ...)
+              - pattern: $PATH.read_text(...)
+              - pattern: $PATH.read_bytes(...)
+              - pattern: $PATH.write_text(...)
+              - pattern: $PATH.write_bytes(...)
+              - pattern: $PATH.unlink(...)
+              - pattern: $UPLOAD.save($PATH, ...)
+              - pattern: os.remove($PATH)
+              - pattern: os.unlink($PATH)
+              - pattern: os.listdir($PATH)
+              - pattern: shutil.rmtree($PATH, ...)
+              - pattern: shutil.copyfileobj($SOURCE, open($PATH, ...))
+          - focus-metavariable: $PATH
+  - id: aishield.python.ssrf
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: "User input decides which address the server requests"
+    metadata:
+      category: security
+      confidence: MEDIUM
+      cwe: "CWE-918"
+      fix_spec: ssrf
+      recommendation: "Compare the host with a fixed list of allowed hosts before the request, allow only https, and do not follow redirects."
+    options:
+      taint_assume_safe_indexes: true
+      taint_assume_safe_comparisons: true
+      taint_assume_safe_numbers: true
+      taint_assume_safe_booleans: true
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.args
+              - pattern: $REQ.form
+              - pattern: $REQ.values
+              - pattern: $REQ.json
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.data
+              - pattern: $REQ.files
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.view_args
+              - pattern: $REQ.query_params
+              - pattern: $REQ.path_params
+              - pattern: $REQ.GET
+              - pattern: $REQ.POST
+              - pattern: $REQ.FILES
+              - pattern: $REQ.COOKIES
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(flask\.|self\.)?(request|req)$
+      # Flask, FastAPI and similar frameworks pass user input as parameters of the route function.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$APP.$METHOD(...)
+                  def $ROUTE(..., $INPUT: $TYPE, ...):
+                    ...
+              - pattern-inside: |
+                  @$APP.$METHOD(...)
+                  def $ROUTE(..., $INPUT: $TYPE = $DEFAULT, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(route|get|post|put|patch|delete|api_route|websocket)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(str|Optional\[str\]|str \| None|Annotated\[str\b.*|HttpUrl|AnyUrl|bytes|UploadFile|dict\b.*|list\[str\])$
+          - focus-metavariable: $INPUT
+      - patterns:
+          - pattern-inside: |
+              @$APP.route(...)
+              def $ROUTE(..., $INPUT, ...):
+                ...
+          - focus-metavariable: $INPUT
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: float(...)
+      - pattern: uuid.UUID(...)
+      - pattern: len(...)
+      - pattern: $DB.execute(...)
+      - pattern: $MODEL.objects. ... .$CALL(...)
+      # The host is fixed, so the input can only change the path.
+      - patterns:
+          - pattern: $TEXT
+          - metavariable-regex:
+              metavariable: $TEXT
+              regex: ^[fFrR]{0,2}["']{1,3}https?://[^/?#{}"'%]+[/?#]
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: requests.$CALL($URL, ...)
+                      - pattern: requests.$CALL(..., url=$URL, ...)
+                      - pattern: httpx.$CALL($URL, ...)
+                      - pattern: httpx.$CALL(..., url=$URL, ...)
+                      - patterns:
+                          - pattern-either:
+                              - pattern: $CLIENT.$CALL($URL, ...)
+                              - pattern: $CLIENT.$CALL(..., url=$URL, ...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  with $LIB(...) as $CLIENT:
+                                    ...
+                              - pattern-inside: |
+                                  async with $LIB(...) as $CLIENT:
+                                    ...
+                              - pattern-inside: |
+                                  $CLIENT = $LIB(...)
+                                  ...
+                          - metavariable-regex:
+                              metavariable: $LIB
+                              regex: ^(httpx\.(Async)?Client|(Async)?Client|requests\.[sS]ession|Session|(aiohttp\.)?ClientSession)$
+                  - metavariable-regex:
+                      metavariable: $CALL
+                      regex: ^(get|post|put|patch|delete|head|options)$
+              - pattern: requests.request($VERB, $URL, ...)
+              - pattern: httpx.request($VERB, $URL, ...)
+              - pattern: httpx.stream($VERB, $URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: urllib.request.urlretrieve($URL, ...)
+              - pattern: urllib.request.Request($URL, ...)
+          - focus-metavariable: $URL
+  - id: aishield.python.open-redirect
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: "User input decides where the browser is redirected"
+    metadata:
+      category: security
+      confidence: MEDIUM
+      cwe: "CWE-601"
+      recommendation: "Redirect only to addresses that the application builds itself, or check the host against a fixed list."
+    options:
+      taint_assume_safe_indexes: true
+      taint_assume_safe_comparisons: true
+      taint_assume_safe_numbers: true
+      taint_assume_safe_booleans: true
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.args
+              - pattern: $REQ.form
+              - pattern: $REQ.values
+              - pattern: $REQ.json
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.data
+              - pattern: $REQ.files
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.view_args
+              - pattern: $REQ.query_params
+              - pattern: $REQ.path_params
+              - pattern: $REQ.GET
+              - pattern: $REQ.POST
+              - pattern: $REQ.FILES
+              - pattern: $REQ.COOKIES
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(flask\.|self\.)?(request|req)$
+      # Flask, FastAPI and similar frameworks pass user input as parameters of the route function.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$APP.$METHOD(...)
+                  def $ROUTE(..., $INPUT: $TYPE, ...):
+                    ...
+              - pattern-inside: |
+                  @$APP.$METHOD(...)
+                  def $ROUTE(..., $INPUT: $TYPE = $DEFAULT, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(route|get|post|put|patch|delete|api_route|websocket)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(str|Optional\[str\]|str \| None|Annotated\[str\b.*|HttpUrl|AnyUrl|bytes|UploadFile|dict\b.*|list\[str\])$
+          - focus-metavariable: $INPUT
+      - patterns:
+          - pattern-inside: |
+              @$APP.route(...)
+              def $ROUTE(..., $INPUT, ...):
+                ...
+          - focus-metavariable: $INPUT
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: float(...)
+      - pattern: uuid.UUID(...)
+      - pattern: $DB.execute(...)
+      - pattern: $MODEL.objects. ... .$CALL(...)
+      - pattern: flask.url_for(...)
+      - pattern: $REQ.url_for(...)
+      - pattern: django.urls.reverse(...)
+      - patterns:
+          - pattern: $TARGET
+          - pattern-inside: |
+              if <... django.utils.http.url_has_allowed_host_and_scheme(...) ...>:
+                ...
+      # A fixed host or a path on this site.
+      - patterns:
+          - pattern: $TEXT
+          - metavariable-regex:
+              metavariable: $TEXT
+              regex: ^[fFrR]{0,2}["']{1,3}(https?://[^/?#{}"'%]+[/?#]|/[^/\\{}"'%])
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: flask.redirect($TARGET, ...)
+              - pattern: django.shortcuts.redirect($TARGET, ...)
+              - pattern: django.http.HttpResponseRedirect($TARGET, ...)
+              - pattern: fastapi.responses.RedirectResponse($TARGET, ...)
+              - pattern: fastapi.responses.RedirectResponse(..., url=$TARGET, ...)
+              - pattern: starlette.responses.RedirectResponse($TARGET, ...)
+              - pattern: starlette.responses.RedirectResponse(..., url=$TARGET, ...)
+          - focus-metavariable: $TARGET
+  - id: aishield.js.sql-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "User input is part of the SQL text"
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe: "CWE-89"
+      fix_spec: sql-injection
+      recommendation: "Keep the SQL text constant and pass the values separately, as query parameters."
+    options:
+      taint_assume_safe_comparisons: true
+      taint_assume_safe_numbers: true
+      taint_assume_safe_booleans: true
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.body
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.searchParams
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request|ctx\.request|ctx\.req|c\.req|event|.*nextUrl)$
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: parseFloat(...)
+      - pattern: BigInt(...)
+      - pattern: $LIB.escape(...)
+      - pattern: $LIB.escapeId(...)
+      - pattern: $LIB.escapeLiteral(...)
+      - pattern: $LIB.escapeIdentifier(...)
+      # Tagged templates, such as Prisma's $queryRaw and Drizzle's sql, send the values separately.
+      - pattern: $TAG`...`
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.$CALL($SQL, ...)
+              - pattern: '$DB.$CALL({..., text: $SQL, ...}, ...)'
+              - pattern: '$DB.$CALL({..., sql: $SQL, ...}, ...)'
+          - pattern-not: $DB.$CALL({...}, ...)
+          - metavariable-regex:
+              metavariable: $CALL
+              regex: ^(query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe|(where|orderBy|having|group)Raw)$
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $DB.$CALL($SQL, ...)
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?i)^(this\.)?(db|database|conn|connection|sqlite)$
+          - metavariable-regex:
+              metavariable: $CALL
+              regex: ^(all|get|run|each|exec|prepare)$
+          - focus-metavariable: $SQL
+  - id: aishield.js.react-unsafe-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "React inserts HTML without cleaning it"
+    metadata:
+      category: security
+      confidence: MEDIUM
+      cwe: "CWE-79"
+      fix_spec: unsafe-llm-output
+      recommendation: "Show the value as text, or clean it with an allowlist such as DOMPurify.sanitize."
+    patterns:
+      - pattern: '{__html: $HTML}'
+      - pattern-not: '{__html: "..."}'
+      - pattern-not: '{__html: $LIB.sanitize(...)}'
+      - pattern-not: '{__html: sanitizeHtml(...)}'
+      - pattern-not: '{__html: JSON.stringify(...)}'
+      - pattern-not-inside: |
+          $HTML = $LIB.sanitize(...);
+          ...
+      - pattern-not-inside: |
+          $HTML = sanitizeHtml(...);
+          ...

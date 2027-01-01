@@ -3,7 +3,7 @@
 stages: [build, test, deploy]
 
 include:
-  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.2.2
+  - component: $CI_SERVER_FQDN/<namespace>/aishield-scanner/ai-security@0.2.3
     inputs:
       engine-image: "registry.gitlab.com/<namespace>/aishield-scanner/engine"
 

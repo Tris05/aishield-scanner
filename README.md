@@ -9,7 +9,7 @@ A GitLab CI/CD component that scans AI and LLM projects for security problems. I
 | **Prompt injection in code** | Follows user input, web pages, files and retrieved documents into system prompts. Follows model output into shell commands, SQL, HTML, file paths, URLs and `eval`. Python is traced across files; JavaScript/TypeScript usually within one function. |
 | **Prompt injection, live** (opt-in) | Attacks your app's model, or a running app, with 16 cases: private-data leaks, system-prompt extraction, cancelled rules, instructions hidden in documents, unwanted tool calls, unsafe HTML. |
 | **LLM design** | Secrets in system prompts, retrieval without an access filter, model-selected functions, endless agent loops, risky MCP tools |
-| **Code** | Semgrep, Bandit and AIShield's own rules |
+| **Code** | Common flaws in Python, JavaScript, TypeScript and React: SQL and command injection, file access, SSRF, redirects, XSS, weak cryptography and more. Uses AIShield's own rules, Semgrep's Python and JavaScript packs, njsscan's rules and Bandit. Other languages get only the secret and dependency checks. |
 | **Dependencies and licences** | OSV-Scanner, Trivy, SBOM |
 | **Secrets** | Gitleaks, detect-secrets, Trivy |
 | **Infrastructure files** | Dockerfile, Terraform, Kubernetes and similar, through Trivy |
@@ -25,8 +25,8 @@ You need a GitLab.com account. Reports are sent to the AIShield dashboard by def
 ### 1. Publish the scanner (once)
 
 1. In GitLab, create a project from this repository: **New project → Import project → Repository by URL**. Name it `aishield-scanner`.
-2. Create a version tag such as `0.2.2` (without a `v`) in that GitLab project: **Code → Tags → New tag**.
-3. Wait for the tag's pipeline. It runs the tests, builds the engine image, scans it and creates a release. The image must then be listed under **Deploy → Container registry** as `engine:0.2.2`.
+2. Create a version tag such as `0.2.3` (without a `v`) in that GitLab project: **Code → Tags → New tag**.
+3. Wait for the tag's pipeline. It runs the tests, builds the engine image, scans it and creates a release. The image must then be listed under **Deploy → Container registry** as `engine:0.2.3`.
 
 Optional: to list the component in the CI/CD Catalog, turn on **Settings → General → Visibility, project features, permissions → CI/CD Catalog project** before you create the tag. The project then also needs a description.
 
@@ -41,7 +41,7 @@ In that project's `.gitlab-ci.yml`:
 
 ```yaml
 include:
-  - component: $CI_SERVER_FQDN/<your-group>/aishield-scanner/ai-security@0.2.2
+  - component: $CI_SERVER_FQDN/<your-group>/aishield-scanner/ai-security@0.2.3
     inputs:
       engine-image: registry.gitlab.com/<your-group>/aishield-scanner/engine
 ```

@@ -11,3 +11,4 @@ aishield-reports
 *.pem
 *.key
 .aishield-target-*/
+rules/packs

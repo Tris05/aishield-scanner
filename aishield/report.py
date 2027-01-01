@@ -12,6 +12,13 @@ from .common import reports_dir, read_json
 
 SEVERITY_ORDER = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
 CODE_CATEGORIES = {"sast", "ai-code-security", "secure-coding", "llm-application-security", "agent-tool-security"}
+# Tools give one weakness different numbers, such as CWE-22, CWE-23 and CWE-73 for a path that the user controls.
+WEAKNESS_FAMILIES = (
+    {"CWE-89", "CWE-564"}, {"CWE-77", "CWE-78", "CWE-88"}, {"CWE-94", "CWE-95", "CWE-96"}, {"CWE-79", "CWE-80", "CWE-116"},
+    {"CWE-22", "CWE-23", "CWE-35", "CWE-36", "CWE-73"}, {"CWE-326", "CWE-327", "CWE-328", "CWE-916"}, {"CWE-330", "CWE-338"}, {"CWE-611", "CWE-776", "CWE-827"},
+)
+FAMILY = {cwe: min(family) for family in WEAKNESS_FAMILIES for cwe in family}
+SECRET_CWES = {"CWE-798", "CWE-259", "CWE-321"}
 CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
 SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
 VULN_ID_RE = re.compile(r"\b(?:CVE-\d{4}-\d{3,}|GHSA-[0-9a-z-]+|PYSEC-\d{4}-\d+|RUSTSEC-\d{4}-\d+|GO-\d{4}-\d+)\b", re.I)
@@ -125,10 +132,10 @@ def _finding_key(item: dict[str, Any]) -> tuple[Any, ...]:
         # Several tools often report the same secret, or the same weakness on the same line, under
         # different titles. One entry keeps the report readable and yields one fix, not several
         # conflicting ones.
-        if item.get("category") == "secrets" or item.get("cwe") == "CWE-798":
+        if item.get("category") == "secrets" or item.get("cwe") in SECRET_CWES:
             return ("secret", item.get("path"), item.get("line"))
         if item.get("cwe") and item.get("category") in CODE_CATEGORIES:
-            return ("weakness", item.get("path"), item.get("line"), item.get("cwe"))
+            return ("weakness", item.get("path"), item.get("line"), FAMILY.get(item["cwe"], item["cwe"]))
     # If multiple tools emit the same source-level rule at the same location, retain one finding
     # while preserving every contributing scanner in source_scanners.
     if item.get("path") and item.get("line") and item.get("category") in {
@@ -136,6 +143,58 @@ def _finding_key(item: dict[str, Any]) -> tuple[Any, ...]:
     }:
         return ("source-location", item.get("category"), item.get("path"), item.get("line"), item.get("title"))
     return ("tool-finding", item.get("id"), item.get("scanner"), item.get("path"), item.get("line"))
+
+
+def _lines(item: dict[str, Any]) -> tuple[int, int]:
+    first = int(item.get("line") or 0)
+    return first, max(first, int(item.get("end_line") or 0))
+
+
+def _specific(item: dict[str, Any]) -> tuple[int, int, int]:
+    """Which of several equivalent findings describes the problem best. It also decides which fix guide is used."""
+    own = str(item.get("rule_id", "")).startswith("aishield.")
+    tool = {"prompt-flow": 4, "semgrep": 3 if own else 2, "bandit": 2, "ai-security-rules": 1}.get(str(item.get("scanner")), 2)
+    return (int(item.get("category") in {"llm-application-security", "secrets"}), SEVERITY_ORDER.get(str(item.get("severity", "medium")).lower(), 3), tool)
+
+
+def _merge(existing: dict[str, Any], item: dict[str, Any], key: tuple[Any, ...]) -> None:
+    sources = set(existing.get("source_scanners", [])) | set(item.get("source_scanners", []))
+    if item.get("scanner"):
+        sources.add(str(item["scanner"]))
+    existing["source_scanners"] = sorted(sources)
+    existing["references"] = sorted(set(existing.get("references", [])) | set(item.get("references", [])))
+    if key[0] in {"weakness", "secret"} and _specific(item) > _specific(existing):
+        for field in ("id", "rule_id", "cwe", "title", "description", "recommendation", "evidence", "category", "scanner", "fix_spec"):
+            if item.get(field):
+                existing[field] = item[field]
+    # Preserve the most severe rating across tools; do not downgrade confidence.
+    for field, order, default in (("severity", SEVERITY_ORDER, 3), ("confidence", CONFIDENCE_ORDER, 2)):
+        if order.get(str(item.get(field, "medium")).lower(), default) > order.get(str(existing.get(field, "medium")).lower(), default):
+            existing[field] = str(item[field]).lower()
+    for field in ("evidence", "recommendation", "description", "package", "installed_version", "fixed_version"):
+        if not existing.get(field) and item.get(field):
+            existing[field] = item[field]
+
+
+def _merge_overlapping(merged: dict[tuple[Any, ...], dict[str, Any]]) -> list[dict[str, Any]]:
+    """Join equal weaknesses on overlapping lines: one tool names the whole statement, another only the line with the call.
+
+    The narrowest finding keeps its place. A wide one joins it, so two separate flaws inside a wide range stay separate.
+    """
+    places: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    joined = set()
+    for key, item in sorted(merged.items(), key=lambda x: (_lines(x[1])[1] - _lines(x[1])[0], _lines(x[1])) if x[0][0] == "weakness" else (0, (0, 0))):
+        if key[0] != "weakness":
+            continue
+        first, last = _lines(item)
+        group = places.setdefault((key[1], key[3]), [])
+        target = next((x for x in group if _lines(x)[0] <= last and first <= _lines(x)[1]), None)
+        if target is None:
+            group.append(item)
+        else:
+            _merge(target, item, key)
+            joined.add(key)
+    return [item for key, item in merged.items() if key not in joined]
 
 
 def normalize_findings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -148,31 +207,10 @@ def normalize_findings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if key not in merged:
             merged[key] = item
             continue
-        existing = merged[key]
-        sources = set(existing.get("source_scanners", [])) | set(item.get("source_scanners", []))
-        if item.get("scanner"):
-            sources.add(str(item["scanner"]))
-        existing["source_scanners"] = sorted(sources)
-        existing["references"] = sorted(set(existing.get("references", [])) | set(item.get("references", [])))
-        # Preserve the most severe rating across tools; do not downgrade confidence.
-        old_sev = str(existing.get("severity", "medium")).lower()
-        new_sev = str(item.get("severity", "medium")).lower()
-        if SEVERITY_ORDER.get(new_sev, 3) > SEVERITY_ORDER.get(old_sev, 3):
-            existing["severity"] = new_sev
-            if key[0] in {"weakness", "secret"}:
-                # Describe the merged entry with its most severe, usually most specific, source.
-                for field in ("id", "rule_id", "title", "description", "recommendation", "evidence",
-                              "category", "scanner", "end_line", "fix_spec"):
-                    if item.get(field):
-                        existing[field] = item[field]
-        old_conf = str(existing.get("confidence", "medium")).lower()
-        new_conf = str(item.get("confidence", "medium")).lower()
-        if CONFIDENCE_ORDER.get(new_conf, 2) > CONFIDENCE_ORDER.get(old_conf, 2):
-            existing["confidence"] = new_conf
-        for field in ("evidence", "recommendation", "description", "package", "installed_version", "fixed_version"):
-            if not existing.get(field) and item.get(field):
-                existing[field] = item[field]
-    return list(merged.values())
+        if _lines(item)[1] < _lines(merged[key])[1]:
+            merged[key]["end_line"] = item.get("end_line")
+        _merge(merged[key], item, key)
+    return _merge_overlapping(merged)
 
 
 def load_findings() -> tuple[list[dict], list[dict]]:
