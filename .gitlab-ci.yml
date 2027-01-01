@@ -60,6 +60,8 @@ validate-python:
   script:
     - python -m compileall -q aishield tests
     - python -m pip install --no-cache-dir -r requirements.txt
+    # Tests must not see this project's real settings and credentials: a failing test could print them.
+    - for name in $(env | sed -n 's/^\(\(AISECURITY\|AISHIELD\)_[A-Z_]*\|[A-Z_]*_API_KEY\)=.*/\1/p'); do unset "$name"; done
     - python -m unittest discover -s tests -v
     - python -m aishield.benchmark
     - python -m pip install --no-cache-dir yamllint==1.37.1
