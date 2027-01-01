@@ -40,13 +40,16 @@ def normalize_repo_url(raw: str) -> str:
     return f"https://{parsed.hostname}{path}"
 
 
-RETRY_WAITS = (10, 30)
+# A sleeping free Render service needs about a minute to start, sometimes more: keep trying for four minutes.
+RETRY_WAITS = (10, 20, 30, 60, 60, 60)
+MAX_RETRY_WAIT = 120
 
 
 def send(url: str, payload: dict, token: str) -> requests.Response:
     """POST the report. Hosted backends may be asleep or busy, so wait and try again when nothing was stored."""
     timeout = float(os.getenv("AISECURITY_UPLOAD_TIMEOUT_SECONDS", "90"))
     for wait in (*RETRY_WAITS, None):
+        problem = "it could not be reached"
         try:
             response = requests.post(url, json=payload, headers={"Authorization": f"Bearer {token}"}, timeout=(10, timeout), allow_redirects=False)
         except (requests.ConnectTimeout, requests.exceptions.SSLError):
@@ -55,9 +58,22 @@ def send(url: str, payload: dict, token: str) -> requests.Response:
         else:
             if response.status_code not in {429, 503} or wait is None:
                 return response
-        print(f"[AIShield] The dashboard is not ready. Trying again in {wait} seconds.", file=sys.stderr, flush=True)
+            problem = f"it answered {response.status_code}{_origin(response)}"
+            asked = str(response.headers.get("Retry-After") or "")
+            if asked.isascii() and asked.isdigit():
+                wait = min(max(wait, int(asked)), MAX_RETRY_WAIT)
+        print(f"[AIShield] The dashboard is not ready ({problem}). Trying again in {wait} seconds.", file=sys.stderr, flush=True)
         time.sleep(wait)
     raise AssertionError("unreachable")
+
+
+def _origin(response: requests.Response) -> str:
+    """Name the hosting service when it answered in place of the dashboard, which always answers in JSON."""
+    if response.status_code not in {429, 502, 503, 504} or "json" in str(response.headers.get("Content-Type") or "").lower():
+        return ""
+    clues = [f"{name}: {response.headers[name]}" for name in ("x-render-routing", "Server", "Retry-After") if response.headers.get(name)]
+    text = "".join(c for c in ", ".join(clues) if c.isprintable())[:200]
+    return " from its hosting service, not from the dashboard itself" + (f"; {text}" if text else "")
 
 
 def _reason(response: requests.Response) -> str:
@@ -109,7 +125,7 @@ def upload(required: bool = False) -> dict:
     if 300 <= response.status_code < 400:
         raise RuntimeError("Dashboard upload endpoint redirected the request; the uploader does not follow redirects with its bearer token.")
     if response.status_code >= 400:
-        raise RuntimeError(f"The dashboard answered {response.status_code}. {_reason(response)}".strip())
+        raise RuntimeError(f"The dashboard answered {response.status_code}{_origin(response)}. {_reason(response)}".strip())
     result = response.json()
     dashboard_url = result.get("dashboard_url")
 

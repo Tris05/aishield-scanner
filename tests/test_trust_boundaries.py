@@ -186,6 +186,7 @@ class UploadTests(unittest.TestCase):
     def answer(status, **body):
         response = uploader.requests.Response()
         response.status_code, response._content = status, json.dumps(body).encode()
+        response.headers["Content-Type"] = "application/json"
         return response
 
     def test_gitlab_token_is_used_without_any_setup(self):
@@ -204,6 +205,26 @@ class UploadTests(unittest.TestCase):
         self.assertIn("403. This GitLab group may not upload.", log)
         # After a read timeout the report may already be stored, so it is not sent twice.
         self.assertEqual(len(self.send(uploader.requests.ReadTimeout())[0]), 1)
+
+    def test_upload_waits_for_a_sleeping_dashboard_and_names_who_refused(self):
+        self.assertGreaterEqual(sum(uploader.RETRY_WAITS), 180)  # a sleeping service needs about a minute to start
+
+        def asleep(**headers):
+            response = self.answer(429)
+            response._content = b"Too Many Requests"
+            response.headers.update({"Content-Type": "text/plain", **headers})
+            return response
+
+        calls, code, log = self.send(*[asleep() for _ in uploader.RETRY_WAITS], self.answer(200))
+        self.assertEqual((len(calls), code), (len(uploader.RETRY_WAITS) + 1, 0))
+        _, code, log = self.send(*[asleep(Server="edge") for _ in range(len(uploader.RETRY_WAITS) + 1)])
+        self.assertEqual(code, 3)
+        self.assertIn("The dashboard answered 429 from its hosting service, not from the dashboard itself; Server: edge.", log)
+        for asked, waited in (("45", "45"), ("9999", "120"), ("2", "10"), ("soon", "10")):
+            self.assertIn(f"Trying again in {waited} seconds", self.send(asleep(**{"Retry-After": asked}), self.answer(200))[2])
+        crash = asleep()
+        crash.status_code = 500
+        self.assertNotIn("hosting service", self.send(crash)[2])
 
     def test_upload_can_be_turned_off(self):
         calls, code, _ = self.send(AISECURITY_UPLOAD_REPORT="false")
