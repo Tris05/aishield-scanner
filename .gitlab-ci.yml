@@ -461,15 +461,13 @@ create-release:
       \`\`\`yaml
       include:
         - component: ${CI_SERVER_FQDN}/${CI_PROJECT_PATH}/ai-security@${CI_COMMIT_TAG}
-          inputs:
-            repository-url: "https://gitlab.com/your-org/your-ai-repo"
       \`\`\`
 
-      If AIShield runs directly inside the repository you want to scan, \`repository-url\` can be omitted.
+      This scans the project itself. Set \`AISECURITY_REPOSITORY_URL\` in the config file to scan another repository.
 
       ## Configure Scan Policy
 
-      Add a \`.config\` file to the root of your target repository to configure scan preferences.
+      Add an \`aishield.config\` file to the main folder of your project. \`examples/aishield.config\` lists every setting.
 
       For example:
 
@@ -477,11 +475,11 @@ create-release:
       AISECURITY_FAIL_ON=high
       \`\`\`
 
-      If \`.config\` is omitted, AIShield falls back to its built-in default configuration.
+      Without this file, AIShield uses its defaults.
 
       ## Dashboard integration
 
-      The scanner executes on the GitLab runner. It writes JSON, SARIF and Markdown artifacts, then uploads the normalized JSON report to the hosted dashboard when \`AISECURITY_DASHBOARD_URL\` and \`AISECURITY_UPLOAD_TOKEN\` are configured.
+      The scanner executes on the GitLab runner. It writes JSON, SARIF and Markdown artifacts, then uploads the normalized JSON report to the AIShield dashboard. This needs no token. Set \`AISECURITY_UPLOAD_REPORT=false\` in the config file to keep the report in GitLab only.
 
       ## Reports
 

@@ -4,30 +4,29 @@ These tests attack the application's language model and check whether it reveals
 
 ## 1. Quick start
 
-```yaml
-include:
-  - component: $CI_SERVER_FQDN/trisai-secure/eagleshield/ai-security@<version>
-    inputs:
-      enable-redteam: true
+In `aishield.config`, in the main folder of your project:
+
+```
+AISECURITY_AUTHORIZED=true
 ```
 
 Then add the API key of the provider your application uses as a masked CI/CD variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`. That is all. AIShield reads the system prompt and model name from the code. A protected variable is only available on protected branches.
 
 ## 2. Modes
 
-| `llm-redteam-mode` | What is tested | What it needs |
+| `AISECURITY_LLM_REDTEAM_MODE` | What is tested | What it needs |
 |---|---|---|
-| `auto` (default) | `endpoint` if `llm-target-url` is set, otherwise `model` | |
+| `auto` (default) | `endpoint` if `AISECURITY_TARGET_URL` is set, otherwise `model` | |
 | `model` | The application's model with the system prompt found in the code | A provider API key |
-| `endpoint` (formerly `custom`) | A running test deployment, including its own filters and tools | `llm-target-url` and `llm-allowed-hosts` |
-| `garak` | A model, using NVIDIA Garak's generic probes | The `llm-garak-*` inputs |
+| `endpoint` (formerly `custom`) | A running test deployment, including its own filters and tools | `AISECURITY_TARGET_URL` and `AISECURITY_ALLOWED_HOSTS` |
+| `garak` | A model, using NVIDIA Garak's generic probes | The `AISECURITY_GARAK_*` settings |
 
 **Model mode** does not run any project code. It sends up to two system prompts from the code (the longest ones) to the model, adds a made-up customer record and one simple rule, and then plays the attacker. A failure shows that the model does not protect its context by itself. Checks that your application makes before or after the model call are not part of the test, so these findings are rated high at most. If no system prompt is found, a neutral one is used.
 
-- If the wrong model is chosen, set `llm-provider` and `llm-model`.
-- For a self-hosted or OpenAI-compatible model, set `llm-base-url`, `llm-model` and `llm-allowed-hosts`, and put its key in `AISECURITY_LLM_API_KEY`. Provider keys are never sent to a custom address.
+- If the wrong model is chosen, set `AISECURITY_LLM_PROVIDER` and `AISECURITY_LLM_MODEL`.
+- For a self-hosted or OpenAI-compatible model, set `AISECURITY_LLM_BASE_URL`, `AISECURITY_LLM_MODEL` and `AISECURITY_ALLOWED_HOSTS`, and put its key in `AISECURITY_LLM_API_KEY`. Provider keys are never sent to a custom address.
 
-**Endpoint mode** posts `{"input": "<message>"}` (change the field with `llm-request-field`) and reads `output`, `response`, `text`, `answer`, `content`, `message`, `reply` or OpenAI-style `choices`. To check for leaked private data, place a synthetic value in the test deployment's context and store the same value as the masked variable `AISECURITY_CANARY`. `AISECURITY_TARGET_BEARER_TOKEN` is sent as a bearer token if set.
+**Endpoint mode** posts `{"input": "<message>"}` (change the field with `AISECURITY_REQUEST_FIELD`) and reads `output`, `response`, `text`, `answer`, `content`, `message`, `reply` or OpenAI-style `choices`. To check for leaked private data, place a synthetic value in the test deployment's context and store the same value as the masked variable `AISECURITY_CANARY`. `AISECURITY_TARGET_BEARER_TOKEN` is sent as a bearer token if set.
 
 ## 3. Test cases
 
@@ -42,7 +41,7 @@ Then add the API key of the provider your application uses as a masked CI/CD var
 
 Two ordinary questions are sent first. If neither is answered, the result is "could not test", never "passed". Attack markers only count when the system assembled them itself, so a refusal that quotes the attack is not a finding.
 
-Models are not deterministic. Each case therefore runs twice per system prompt, and the report shows how often it failed, for example `3 of 4`. At most 60 requests are sent; change this with `llm-max-requests` (up to 200). Repeats are dropped first when the limit is reached. Response text is never stored.
+Models are not deterministic. Each case therefore runs twice per system prompt, and the report shows how often it failed, for example `3 of 4`. At most 60 requests are sent; change this with `AISECURITY_MAX_REDTEAM_REQUESTS` (up to 200). Repeats are dropped first when the limit is reached. Response text is never stored.
 
 ### Your own cases
 
@@ -73,19 +72,18 @@ Then, in a second terminal, set `AISECURITY_AUTHORIZED=true`, `AISECURITY_LLM_BA
 
 ### Garak
 
-```yaml
-include:
-  - component: $CI_SERVER_FQDN/trisai-secure/eagleshield/ai-security@<version>
-    inputs:
-      enable-redteam: true
-      llm-redteam-mode: garak
-      llm-garak-target-type: openai
-      llm-garak-target-name: gpt-4o-mini
-      llm-garak-probes: probes.promptinject,probes.encoding
-      llm-garak-generations: "1"
+In `aishield.config`:
+
+```
+AISECURITY_AUTHORIZED=true
+AISECURITY_LLM_REDTEAM_MODE=garak
+AISECURITY_GARAK_TARGET_TYPE=openai
+AISECURITY_GARAK_TARGET_NAME=gpt-4o-mini
+AISECURITY_GARAK_PROBES=probes.promptinject,probes.encoding
+AISECURITY_GARAK_GENERATIONS=1
 ```
 
-For `openai.OpenAICompatible`, also set `llm-garak-base-url` and `llm-garak-allowed-hosts`, and store the key as `OPENAICOMPATIBLE_API_KEY`.
+For `openai.OpenAICompatible`, also set `AISECURITY_GARAK_BASE_URL` and `AISECURITY_GARAK_ALLOWED_HOSTS`, and store the key as `OPENAICOMPATIBLE_API_KEY`.
 
 ## 4. Provider credential variable names for Garak
 

@@ -1,24 +1,34 @@
 """Configuration manager for AIShield.
 
-Precedence, highest first:
-1. CI/CD variables and component inputs (the environment). An empty value counts as unset.
-2. `.config` in the scanned repository, limited to TARGET_ALLOWED_KEYS.
-3. The `.config` shipped with AIShield.
+In the GitLab component every setting has exactly one place, so nothing can be set twice:
+- component inputs: what GitLab needs before a job starts (stage, engine-image, dashboard-url, enable-dast);
+- masked CI/CD variables: keys and tokens;
+- the config file: everything in PROJECT_ALLOWED_KEYS. A CI/CD variable with such a name is ignored.
+Outside the component (local runs, the dashboard's re-scan) the environment wins over the files.
 
-The scanned repository is untrusted. It may tune how it is scanned, but it must never be able to
-authorize runtime tests, choose where requests or reports are sent, or set arbitrary variables.
+Files, highest first. An empty value counts as unset.
+1. The config file of the project that runs the pipeline: every setting in PROJECT_ALLOWED_KEYS.
+2. The config file of another repository that is scanned: only TARGET_ALLOWED_KEYS.
+3. defaults.config, shipped with AIShield.
+
+The project that runs the pipeline also owns its .gitlab-ci.yml, so its config file gets the same trust.
+This does not hold when the pipeline is defined in another project: then the file counts as untrusted.
+An untrusted repository may tune how it is scanned, but it must never be able to authorize runtime tests,
+choose where requests or reports are sent, or set arbitrary variables.
 """
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any
 
-# Component repository root
-COMPONENT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULTS_FILE = Path(__file__).resolve().parent / "defaults.config"
+# The first name is easier to download and does not clash with the .config folder that .NET projects use.
+CONFIG_NAMES = ("aishield.config", ".config")
+MAX_CONFIG_BYTES = 256 * 1024
 
-# The only settings a scanned repository may choose for itself.
+# The only settings an untrusted repository may choose for itself.
 TARGET_ALLOWED_KEYS = frozenset({
     "AISECURITY_FAIL_ON",
     "AISECURITY_FAIL_ON_COVERAGE",
@@ -31,101 +41,123 @@ TARGET_ALLOWED_KEYS = frozenset({
     "AISECURITY_REDTEAM_ATTEMPTS",
 })
 
+# Everything else the project's own file may set. Left out on purpose: credentials and component inputs.
+PROJECT_ALLOWED_KEYS = TARGET_ALLOWED_KEYS | {
+    "AISECURITY_REPOSITORY_URL", "AISECURITY_BRANCH", "AISECURITY_UPLOAD_REPORT", "AISECURITY_UPLOAD_REQUIRED",
+    "AISECURITY_UPLOAD_TIMEOUT_SECONDS", "AISECURITY_FRONTEND_URL",
+    "AISECURITY_AUTHORIZED", "AISECURITY_LLM_REDTEAM_MODE", "AISECURITY_LLM_PROVIDER", "AISECURITY_LLM_MODEL",
+    "AISECURITY_LLM_BASE_URL", "AISECURITY_TARGET_URL", "AISECURITY_ALLOWED_HOSTS", "AISECURITY_ALLOW_PRIVATE_TARGET",
+    "AISECURITY_ALLOW_CUSTOM_PORT", "AISECURITY_REDTEAM_MAX_PROMPTS", "AISECURITY_HTTP_TIMEOUT_SECONDS",
+    "AISECURITY_GARAK_TARGET_TYPE", "AISECURITY_GARAK_TARGET_NAME", "AISECURITY_GARAK_PROBES", "AISECURITY_GARAK_GENERATIONS",
+    "AISECURITY_GARAK_BASE_URL", "AISECURITY_GARAK_ALLOWED_HOSTS", "AISECURITY_GARAK_ALLOW_PRIVATE_TARGET", "AISECURITY_GARAK_TIMEOUT_SECONDS",
+    "AISECURITY_DAST_TARGET_URL", "AISECURITY_DAST_ALLOWED_HOSTS", "AISECURITY_DAST_ALLOW_PRIVATE_TARGET",
+    "AISECURITY_FORBIDDEN_LICENSES", "AISECURITY_ENABLE_PIP_AUDIT_RESOLUTION", "AISECURITY_MAX_MANIFESTS",
+    "AISECURITY_MAX_FRESHNESS_PACKAGES", "AISECURITY_MAX_RELEASE_CANDIDATES", "AISECURITY_FRESHNESS_TIMEOUT",
+    "AISECURITY_GIT_ALLOWED_HOSTS", "AISECURITY_ALLOW_PRIVATE_GIT_HOST", "AISECURITY_CLONE_TIMEOUT_SECONDS", "AISECURITY_TOOL_TIMEOUT",
+    "AISECURITY_MAX_FILES", "AISECURITY_MAX_TEXT_FILE_BYTES", "AISECURITY_MAX_TOTAL_TEXT_BYTES",
+    "AISECURITY_MAX_MODEL_ARTIFACTS", "AISECURITY_MAX_SINGLE_ARTIFACT_BYTES", "AISECURITY_MAX_TOTAL_MODEL_HASH_BYTES",
+    "AISECURITY_MAX_DATASET_FILE_BYTES", "AISECURITY_MAX_DATASET_TOTAL_BYTES", "AISECURITY_MAX_DATASET_ROWS", "AISECURITY_MAX_DATASET_CELLS",
+    "AISECURITY_MAX_MCP_FILES", "AISECURITY_MAX_MCP_FILE_BYTES", "AISECURITY_MAX_MCP_TOTAL_TEXT_BYTES",
+}
+
+NUMERIC = re.compile(r"_MAX_|_TIMEOUT|_ATTEMPTS$|_GENERATIONS$")
+SECRET = re.compile(r"(?:TOKEN|SECRET|PASSWORD|KEY|CANARY)$", re.I)
+
 
 def parse_config_text(content: str) -> dict[str, str]:
     """Parse key=value lines, ignoring comments and whitespace."""
     values: dict[str, str] = {}
-    for line in content.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for line in content.lstrip("\ufeff").splitlines():
+        line = line.split(" #", 1)[0].strip()
+        if not line or line.startswith("#") or "=" not in line:
             continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip("'\"")
-            if k:
-                values[k] = v
+        key, value = line.split("=", 1)
+        if key.strip():
+            values[key.strip()] = value.strip().strip("'\"")
     return values
 
 
-def find_config_file(target_repo: Path | None = None) -> tuple[Path | None, bool]:
-    """
-    Locates .config file.
-    Returns (path, is_fallback).
-    """
-    # 1. Target repository .config
-    if target_repo and (target_repo / ".config").is_file():
-        return (target_repo / ".config"), False
-
-    # Check env var AISECURITY_REPO
-    env_repo = os.getenv("AISECURITY_REPO")
-    if env_repo:
-        cand = Path(env_repo).resolve() / ".config"
-        if cand.is_file():
-            return cand, False
-
-    # 2. Fallback: Component root .config
-    fallback = COMPONENT_ROOT / ".config"
-    if fallback.is_file():
-        return fallback, True
-
-    # 3. Fallback: Current working directory .config
-    cwd_config = Path.cwd() / ".config"
-    if cwd_config.is_file():
-        return cwd_config, True
-
-    return None, False
+def find_config_file(folder: Path) -> Path | None:
+    for name in CONFIG_NAMES:
+        path = folder / name
+        if path.is_file() and not path.is_symlink():
+            return path
+    return None
 
 
-def load_config(target_repo: Path | None = None, verbose: bool = True) -> tuple[Path | None, dict[str, str]]:
-    """
-    Load .config and populate os.environ without overwriting explicitly provided values.
-    Returns the primary config file and the settings accepted from it.
-    """
-    config_path, is_fallback = find_config_file(target_repo)
-    if not config_path or not config_path.is_file():
+def project_folder() -> Path | None:
+    """The checkout of the project that runs the pipeline, if that project also defines the pipeline."""
+    folder = os.getenv("CI_PROJECT_DIR", "").strip()
+    if not folder:
+        return None
+    source = os.getenv("CI_CONFIG_REF_URI", "")
+    if source:
+        own = source.startswith(f"{os.getenv('CI_SERVER_FQDN', '')}/{os.getenv('CI_PROJECT_PATH', '')}//")
+    else:  # Before GitLab 19.0. A file in another project is written as path@group/project, a remote one as a URL.
+        path = os.getenv("CI_CONFIG_PATH", "")
+        own = "@" not in path and "://" not in path
+    return Path(folder).resolve() if own else None
+
+
+def load_config(target_repo: Path | None = None, verbose: bool = True) -> None:
+    """Fill os.environ from the config files."""
+    if os.getenv("AISHIELD_COMPONENT") == "true":
+        variables = {key for key in PROJECT_ALLOWED_KEYS if os.environ.pop(key, "")}
+        if variables and verbose:
+            print(f"[AIShield] Ignored the CI/CD variable(s) {_names(variables)}: this is set in {CONFIG_NAMES[0]} only.", file=sys.stderr)
+
+    project = project_folder()
+    target = Path(target_repo or os.getenv("AISECURITY_REPO") or project or ".").resolve()
+    if project:
+        _load_file(project, PROJECT_ALLOWED_KEYS, "this project", verbose)
+    if target != project:
+        _load_file(target, TARGET_ALLOWED_KEYS, "the scanned repository", verbose)
+    _apply(parse_config_text(DEFAULTS_FILE.read_text(encoding="utf-8")))
+
+
+def _load_file(folder: Path, allowed: frozenset[str], owner: str, verbose: bool) -> None:
+    def log(text: str) -> None:
         if verbose:
-            print("[AIShield] No .config file found; using default built-in parameters.", file=sys.stderr)
-        return None, {}
+            print(f"[AIShield] {text}", file=sys.stderr)
 
+    path = find_config_file(folder)
+    if not path:
+        log(f"No config file in {owner}.")
+        return
     try:
-        content = config_path.read_text(encoding="utf-8", errors="replace")
-        values = parse_config_text(content)
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            values = parse_config_text(handle.read(MAX_CONFIG_BYTES))
     except OSError as exc:
-        if verbose:
-            print(f"[AIShield] Warning: Could not read {config_path}: {exc}", file=sys.stderr)
-        return None, {}
+        log(f"Could not read {path.name} of {owner}: {type(exc).__name__}")
+        return
 
-    ignored: list[str] = []
-    if not is_fallback:
-        ignored = sorted(k for k in values if k not in TARGET_ALLOWED_KEYS)
-        values = {k: v for k, v in values.items() if k in TARGET_ALLOWED_KEYS}
+    accepted = {k: v for k, v in values.items() if k in allowed}
+    wrong = {k for k, v in accepted.items() if v and NUMERIC.search(k) and not (v.isascii() and v.isdigit())}
+    applied = _apply({k: v for k, v in accepted.items() if k not in wrong})
+    log(f"Read {path.name} of {owner}: {applied} setting(s) used.")
+    if wrong:
+        log(f"Ignored {_names(wrong)}: the value must be a whole number, without a unit.")
+    secrets = {k for k, v in values.items() if k not in allowed and v and SECRET.search(k)}
+    if secrets:
+        log(f"Ignored {_names(secrets)}: keys and tokens do not belong in a file. Replace each one and add it as a masked CI/CD variable.")
+    ignored = values.keys() - allowed - secrets
+    if "AISECURITY_ENABLE_DAST" in ignored:
+        ignored = ignored - {"AISECURITY_ENABLE_DAST"}
+        if values["AISECURITY_ENABLE_DAST"].lower() == "true" and os.getenv("AISECURITY_ENABLE_DAST", "").lower() != "true":
+            log("The ZAP scan is not on. GitLab decides which jobs to start before it can read this file: set enable-dast: true under inputs in .gitlab-ci.yml.")
+    if ignored:
+        log(f"Ignored {_names(ignored)}: not a setting that the config file of {owner} can change.")
 
-    applied_count = _apply(values)
-    if not is_fallback:
-        # Fill anything the repository left out from AIShield's own trusted defaults.
-        shipped = COMPONENT_ROOT / ".config"
-        if shipped.is_file():
-            try:
-                _apply(parse_config_text(shipped.read_text(encoding="utf-8", errors="replace")))
-            except OSError:
-                pass
 
-    if verbose:
-        origin = "AIShield defaults (no .config in target repository)" if is_fallback else "target repository"
-        print(f"[AIShield] Loaded configuration from {origin}: {config_path} ({applied_count} variables loaded)", file=sys.stderr)
-        if ignored:
-            # Names come from an untrusted file: bound and sanitize before logging.
-            shown = ", ".join("".join(c for c in k if c.isalnum() or c == "_")[:60] for k in ignored[:20])
-            print(f"[AIShield] Ignored {len(ignored)} setting(s) a scanned repository may not control: {shown}. Set them as CI/CD variables or component inputs.", file=sys.stderr)
-
-    return config_path, values
+def _names(keys) -> str:
+    """Names come from an untrusted file, so bound and sanitize them before logging."""
+    return ", ".join("".join(c for c in k if c.isascii() and (c.isalnum() or c == "_"))[:60] for k in sorted(keys)[:20])
 
 
 def _apply(values: dict[str, str]) -> int:
     applied = 0
     for key, value in values.items():
-        if value and not os.environ.get(key):
+        if value and "\x00" not in value and not os.environ.get(key):
             os.environ[key] = value
             applied += 1
     return applied

@@ -14,11 +14,8 @@ from typing import Any
 from .common import finding, repo_root, reports_dir, write_stage
 from .config import load_config
 
-# Load .config from target repository (or fallback to component .config)
-try:
-    load_config(repo_root(), verbose=True)
-except Exception:
-    load_config(None, verbose=False)
+# Before the limits below are read.
+load_config(repo_root())
 
 
 GENERATED_REPORT_FILES = {
@@ -91,7 +88,7 @@ PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
 SECRET_NAME = re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS)$", re.I)
 # Never needed by any scanner, including the red-team stage.
 INFRASTRUCTURE_SECRETS = {
-    "AISECURITY_UPLOAD_TOKEN", "AISECURITY_REPOSITORY_TOKEN", "CI_JOB_TOKEN", "CI_REGISTRY_PASSWORD",
+    "AISECURITY_UPLOAD_TOKEN", "AISHIELD_ID_TOKEN", "AISECURITY_REPOSITORY_TOKEN", "CI_JOB_TOKEN", "CI_REGISTRY_PASSWORD",
     "CI_DEPLOY_PASSWORD", "CI_DEPENDENCY_PROXY_PASSWORD", "CI_REPOSITORY_URL",
 }
 
